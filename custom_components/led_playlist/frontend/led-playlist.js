@@ -651,6 +651,9 @@ class LedPlaylistPanel extends HTMLElement {
       out.textContent = (warn ? "Warning: " + warn + "\n" : "") + (shown !== undefined ? "Renders now as: " + shown + "  (frozen on the display when you publish)" : "");
     } else if (l.type === "image") {
       out.className = warn ? "err" : "hint";
+      const box = this.boxes[l.id];
+      const sz = this.$("imgsize");
+      if (sz) sz.textContent = box ? `Drawn at ${box[2]} x ${box[3]} px` : "";
       out.textContent = (warn ? "Warning: " + warn + "\n" : "") + (shown !== undefined && !(warn && warn.includes("left out")) ? "Using file: " + shown + "  (path is evaluated when you publish)" : "");
       this._refreshPalette();
     }
@@ -665,7 +668,13 @@ class LedPlaylistPanel extends HTMLElement {
     this._renderRecolor();
   }
   _renderImageProps(l) {
-    const num = (k, label, min, max) => `<label>${label}<input type="number" data-scope="layer" data-k="${k}" min="${min}" max="${max}" value="${l[k]}"></label>`;
+    const num = (k, label, min, max, step = 1) => `<label>${label}<input type="number" data-scope="layer" data-k="${k}" min="${min}" max="${max}" step="${step}" value="${l[k]}"></label>`;
+    const sizeRow = {
+      scale: num("scale", "Scale (x)", 0.05, 16, 0.05),
+      width: num("w", "Width (px)", 1, 1024) + `<span class="hint">height follows</span>`,
+      height: num("h", "Height (px)", 1, 1024) + `<span class="hint">width follows</span>`,
+      exact: num("w", "Width (px)", 1, 1024) + num("h", "Height (px)", 1, 1024),
+    }[l.fit || "scale"];
     const options = (cur) => `<option value="">Choose a file…</option>` + this.images.map((i) => `<option value="${esc(i.id)}">${esc(i.id)} (${i.w}x${i.h})</option>`).join("");
     this.$("layerProps").innerHTML = `<h4>Image layer</h4>
       <label class="hint">Name<input type="text" data-scope="layer" data-k="name" value="${esc(l.name)}" style="width:100%"></label>
@@ -674,7 +683,14 @@ class LedPlaylistPanel extends HTMLElement {
       <label class="hint" title="Used when the template fails or the file does not exist">Fallback file<input type="text" data-scope="layer" data-k="fallback" value="${esc(l.fallback)}" style="width:100%" placeholder="weather/unknown.png"></label>
       <select data-pick="fallback">${options()}</select>
       <div id="tplout" class="hint"></div>
-      <div class="row">${num("x", "X", -2048, 2048)}${num("y", "Y", -2048, 2048)}${num("scale", "Scale (x)", 1, 16)}${num("tolerance", "Tolerance", 0, 255)}</div>
+      <div class="row">${num("x", "X", -2048, 2048)}${num("y", "Y", -2048, 2048)}${num("tolerance", "Tolerance", 0, 255)}</div>
+      <h4>Size</h4>
+      <div class="row">
+        <label title="Exact size can stretch the image; the other modes keep its proportions">Fit<select data-scope="layer" data-k="fit">${[["scale", "Scale factor"], ["width", "Width (ratio kept)"], ["height", "Height (ratio kept)"], ["exact", "Exact size"]].map(([v, n]) => `<option value="${v}" ${(l.fit || "scale") === v ? "selected" : ""}>${n}</option>`).join("")}</select></label>
+        <label title="Crisp copies pixels (best for pixel art, uneven at non-integer sizes). Smooth blends colours (best for shrinking logos and photos).">Resize<select data-scope="layer" data-k="resize">${[["crisp", "Crisp (sharp pixels)"], ["smooth", "Smooth (blend)"]].map(([v, n]) => `<option value="${v}" ${(l.resize || "crisp") === v ? "selected" : ""}>${n}</option>`).join("")}</select></label>
+      </div>
+      <div class="row" style="align-items:flex-end">${sizeRow}</div>
+      <div id="imgsize" class="hint"></div>
       <h4>Colours</h4>
       <div class="hint">Each colour of the image can be replaced. Pixels within the tolerance of a colour follow it.</div>
       <div id="recolor" style="display:flex;flex-direction:column;gap:5px"></div>
@@ -733,7 +749,12 @@ class LedPlaylistPanel extends HTMLElement {
       if (k === "duration_s") { k = "duration_ms"; v = Math.max(50, Math.round(v * 1000)); }
       this._mutate(`${scope}:${obj.id}:${k}`, () => { obj[k] = v; });
       if (k === "name" || k === "duration_ms") { this._renderFrames(); this._renderLayers(); }
-      if (k === "background" || k === "font" || k === "path" || k === "fallback") this._requestRender(true);
+      if (obj.type === "image" && k === "fit") {
+        const b = this.boxes[obj.id];
+        if (b && v !== "scale") this._mutate(`${scope}:${obj.id}:size`, () => { obj.w = Math.max(1, Math.min(1024, b[2])); obj.h = Math.max(1, Math.min(1024, b[3])); });
+        this._renderImageProps(obj);
+      }
+      if (k === "background" || k === "font" || k === "path" || k === "fallback" || k === "fit" || k === "resize") this._requestRender(true);
     });
     props.addEventListener("click", (e) => {
       const b = e.target.closest("button");
@@ -769,7 +790,7 @@ class LedPlaylistPanel extends HTMLElement {
   _addLayer(type, silent = false) {
     if (!silent) this._pushUndo();
     const l = type === "image"
-      ? { id: uid(), type, name: "Image", visible: true, path: "weather/sunny.png", fallback: "", x: 0, y: 0, scale: 1, tolerance: 40, recolor: {} }
+      ? { id: uid(), type, name: "Image", visible: true, path: "weather/sunny.png", fallback: "", x: 0, y: 0, fit: "scale", scale: 1, w: 32, h: 32, resize: "crisp", tolerance: 40, recolor: {} }
       : type === "pixels"
       ? (() => { const c = document.createElement("canvas"); c.width = this.w; c.height = this.h; return { id: uid(), type, name: "Pixels", visible: true, png: c.toDataURL("image/png") }; })()
       : { id: uid(), type, name: "Text", visible: true, text: "Hello", font: "", size: 12, color: "#ffffff", x: 0, y: 0, w: this.w, h: 0, align: "left", valign: "top", antialias: false, wrap: true, line_spacing: 0, fallback: "--" };

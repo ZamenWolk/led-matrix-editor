@@ -45,6 +45,17 @@ def _int(v: Any, default: int, lo: int, hi: int) -> int:
     return max(lo, min(hi, n))
 
 
+def _float(v: Any, default: float, lo: float, hi: float) -> float:
+    try:
+        n = float(v)
+    except (TypeError, ValueError):
+        return default
+    if n != n:  # NaN
+        return default
+    n = round(max(lo, min(hi, n)), 2)
+    return int(n) if n == int(n) else n
+
+
 def _color(v: Any, default: str) -> str:
     return v.lower() if isinstance(v, str) and _COLOR_RE.match(v) else default
 
@@ -124,7 +135,11 @@ def new_image_layer(path: str = "") -> dict:
         "fallback": "",
         "x": 0,
         "y": 0,
+        "fit": "scale",
         "scale": 1,
+        "w": 32,
+        "h": 32,
+        "resize": "crisp",
         "tolerance": 40,
         "recolor": {},
     }
@@ -191,7 +206,11 @@ def normalize_layer(raw: Any, width: int, height: int) -> dict | None:
             fallback=_str(raw.get("fallback"), "", 300),
             x=_int(raw.get("x"), 0, -2048, 2048),
             y=_int(raw.get("y"), 0, -2048, 2048),
-            scale=_int(raw.get("scale"), 1, 1, 16),
+            fit=_choice(raw.get("fit"), ("scale", "width", "height", "exact"), "scale"),
+            scale=_float(raw.get("scale"), 1.0, 0.05, 16.0),
+            w=_int(raw.get("w"), 32, 1, 1024),
+            h=_int(raw.get("h"), 32, 1, 1024),
+            resize=_choice(raw.get("resize"), ("crisp", "smooth"), "crisp"),
             tolerance=_int(raw.get("tolerance"), 40, 0, 255),
             recolor=recolor,
         )

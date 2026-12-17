@@ -125,6 +125,13 @@ delete playlists (a display always keeps at least one). Switching playlists save
 An image layer draws a small image at X/Y. Scaling is nearest-neighbour (crisp pixels), and half-transparent
 pixels are snapped to opaque or empty because an LED panel has no half-lit pixels.
 
+**Size.** *Fit* picks how the image is sized: a **scale factor** (decimals allowed, 0.05 to 16), a **width** or a
+**height** in pixels (the other side follows the aspect ratio), or an **exact** width and height (may stretch).
+*Resize* is **Crisp** (nearest neighbour, keeps pixel art sharp; at a non-integer size some pixels are drawn
+wider than others) or **Smooth** (blends colours, best for shrinking logos and photos; no ringing, and the edges stay
+hard). Sizes are limited to 1024 px per side. Recolouring happens on the original image, before resizing, so it keeps
+working with both modes; Smooth adds in-between colours, so use a higher tolerance if you recolour a resized photo.
+
 **Recolouring.** The Colours section lists every colour found in the image. Change the colour next to a row and every
 pixel within *Tolerance* (RGB distance, default 40) of that source colour takes the new colour; edge pixels snap to the
 *nearest* source colour, so the parts of an icon stay separate. This works best on flat-colour pixel art.

@@ -13,7 +13,7 @@ from .encoding import (
     rgb565_be_to_rgb,
     rgb_to_rgb565_be,
 )
-from .images import recolor, scale_nearest
+from .images import recolor, resize_image, target_size
 from .model import PNG_PREFIX
 
 
@@ -110,7 +110,9 @@ def render_image_layer(
         warnings[layer["id"]] = f"image {path!r} not found, layer left out"
         return None
     used[layer["id"]] = chosen
-    im = scale_nearest(recolor(im, layer["recolor"], layer["tolerance"]), layer["scale"])
+    im = recolor(im, layer["recolor"], layer["tolerance"])
+    size = target_size(im.width, im.height, layer["fit"], layer["scale"], layer["w"], layer["h"])
+    im = resize_image(im, size, layer["resize"] == "smooth")
     canvas = Image.new("RGBA", size, (0, 0, 0, 0))
     canvas.paste(im, (layer["x"], layer["y"]))
     return canvas, [layer["x"], layer["y"], im.width, im.height]
