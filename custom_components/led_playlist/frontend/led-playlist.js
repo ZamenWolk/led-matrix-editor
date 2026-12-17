@@ -262,7 +262,7 @@ class LedPlaylistPanel extends HTMLElement {
             <button data-tool="picker" title="Pick colour (I)">Pick</button>
             <button data-tool="move" title="Select / move text layers (V, arrows nudge)">Move text</button>
             <span class="sep"></span>
-            <label class="row" style="gap:4px;flex:0">Brush <select id="brush"><option>1</option><option>2</option><option>3</option><option>4</option></select></label>
+            <label class="row" style="gap:4px;flex:0;flex-wrap:nowrap;white-space:nowrap;align-items:center">Brush <input type="range" id="brush" min="1" max="32" step="1" value="1" style="width:110px"><input type="number" id="brushNum" min="1" max="32" step="1" value="1" style="width:58px"></label>
             <input type="color" id="color" value="#ffffff" title="Paint colour">
             <label class="row" style="gap:4px;flex:0;white-space:nowrap" title="Fill: region = what you see (all layers) instead of the active layer's own pixels"><input type="checkbox" id="fillAll"> fill all layers</label>
             <span class="sep"></span>
@@ -310,7 +310,15 @@ class LedPlaylistPanel extends HTMLElement {
     $("fontsBtn").onclick = () => this._openFonts();
     $("tools").addEventListener("click", (e) => { const t = e.target.closest("[data-tool]"); if (t) this._setTool(t.dataset.tool); });
     $("fillAll").onchange = (e) => (this.fillAll = e.target.checked);
-    $("brush").onchange = (e) => (this.brush = Number(e.target.value));
+    const setBrush = (v) => {
+      const n = clamp(Math.round(Number(v)) || 1, 1, 32);
+      this.brush = n;
+      $("brush").value = n;
+      $("brushNum").value = n;
+    };
+    $("brush").oninput = (e) => setBrush(e.target.value);
+    $("brushNum").oninput = (e) => { if (e.target.value !== "") { this.brush = clamp(Math.round(Number(e.target.value)) || 1, 1, 32); $("brush").value = this.brush; } };
+    $("brushNum").onchange = (e) => setBrush(e.target.value);
     $("color").oninput = (e) => this._setColor(e.target.value, false);
     $("color").onchange = (e) => this._setColor(e.target.value, true);
     $("ledToggle").onclick = () => { this.led = !this.led; this._paint(); this._syncToolbar(); };
