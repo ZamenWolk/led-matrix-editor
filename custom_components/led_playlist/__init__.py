@@ -14,6 +14,7 @@ from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.typing import ConfigType
 
+from . import model
 from .const import DOMAIN, PANEL_URL_PATH, STATIC_URL
 from .manager import LedDisplay
 from .websocket import async_register_websocket
@@ -26,7 +27,11 @@ CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 FRONTEND_DIR = Path(__file__).parent / "frontend"
 SERVICE_PUBLISH = "publish"
 SERVICE_PUBLISH_SCHEMA = vol.Schema(
-    {vol.Optional("entry_id"): cv.string, vol.Optional("force", default=False): cv.boolean}
+    {
+        vol.Optional("entry_id"): cv.string,
+        vol.Optional("playlist"): cv.string,
+        vol.Optional("force", default=False): cv.boolean,
+    }
 )
 
 
@@ -58,8 +63,13 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             entries = [e for e in entries if e.entry_id == entry_id]
             if not entries:
                 raise HomeAssistantError(f"No loaded LED Playlist entry with id {entry_id}")
+        ref = call.data.get("playlist")
+        if ref:  # only displays that have a playlist with that name/id
+            entries = [e for e in entries if model.find_playlist(e.runtime_data.library, ref)]
+            if not entries:
+                raise HomeAssistantError(f"No LED Playlist display has a playlist {ref!r}")
         for entry in entries:
-            await entry.runtime_data.async_publish(force=call.data["force"], reason="service")
+            await entry.runtime_data.async_publish(force=call.data["force"], reason="service", playlist=ref)
 
     hass.services.async_register(DOMAIN, SERVICE_PUBLISH, _publish, SERVICE_PUBLISH_SCHEMA)
     return True

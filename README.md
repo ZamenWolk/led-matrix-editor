@@ -3,6 +3,8 @@
 A WYSIWYG editor for a **128x64 HUB75 LED playlist**, published over MQTT as RGB565 to an ESP32.
 It is a custom integration (backend) with a sidebar editor panel and a Lovelace card (frontend).
 
+- **Several named playlists per display** (Day, Night, Party...): you edit any of them, and publishing one puts it
+  on the display (the ESP holds one playlist at a time)
 - Playlist of frames, each with its own **display time**
 - Per frame: **uniform background colour** + ordered **layers**
   - **Pixel layers**: pencil, eraser, flood fill, colour picker, brush size, undo/redo
@@ -75,15 +77,41 @@ type: custom:led-playlist-card
 title: Hall display        # optional
 entry_id: 01ABC...         # optional, defaults to the first display
 source: published          # published = what the display shows (frozen), draft = saved playlist, templates as of now
+playlist: Night           # optional: a playlist name; default = the one on the display
 led: true                  # round LEDs (false = flat pixels)
 refresh: 30                # seconds between reloads
 show_publish: false        # admin-only Publish button
 ```
 
+With `source: published` and a `playlist` that is not the one on the display, the card says so instead of
+showing something else. With `source: draft` it shows that playlist's saved frames.
+
 ## Service
 
-`led_playlist.publish` (`entry_id` optional, `force` optional): evaluate the templates now, render and send.
+`led_playlist.publish` (`entry_id`, `playlist`, `force`, all optional): evaluate the templates now, render and send.
+`playlist` is the name (or id) of a saved playlist, case-insensitive; without it the playlist already on the display
+is republished. Displays that have no playlist of that name are skipped, and it is an error if none has it.
 Skipped when the result is identical to what is already published; `force: true` sends anyway with a fresh version.
+
+```yaml
+# e.g. switch the display to the night playlist at sunset
+automation:
+  - trigger: { platform: sun, event: sunset }
+    action:
+      - action: led_playlist.publish
+        data: { playlist: Night }
+```
+
+## Playlists
+
+The editor header has a playlist selector and a **Playlists...** dialog to create (empty), duplicate, rename and
+delete playlists (a display always keeps at least one). Switching playlists saves your edits to the one you leave.
+
+- **On display** marks the playlist that was last published. The card and the automatic resend (when the display
+  reports a different version) follow it: they replay its frozen frames, whatever you are editing.
+- Deleting the playlist that is on the display does not change the display; it keeps showing it until you publish
+  another one.
+- Existing single-playlist setups are migrated on first start: the playlist becomes "Default" and stays on the display.
 
 ## Image layers and weather icons
 

@@ -245,3 +245,68 @@ _BAD_VALUE = re.compile(r"\b(unavailable|unknown)\b", re.IGNORECASE)
 def is_bad_value(text: str) -> bool:
     """A template result that must not be frozen onto the display (entity unavailable/unknown)."""
     return bool(_BAD_VALUE.search(text))
+
+
+# ------------------------------------------------------------ playlist library
+MAX_PLAYLISTS = 50
+DEFAULT_PLAYLIST_NAME = "Default"
+
+
+def clean_playlist_name(raw: Any, fallback: str = "Playlist") -> str:
+    name = " ".join(str(raw or "").split())[:60]
+    return name or fallback
+
+
+def unique_name(name: str, taken: list[str]) -> str:
+    """``name`` made unique among ``taken`` (case-insensitive): "Night", "Night 2", "Night 3"..."""
+    lowered = {t.casefold() for t in taken}
+    if name.casefold() not in lowered:
+        return name
+    n = 2
+    while f"{name[:55]} {n}".casefold() in lowered:
+        n += 1
+    return f"{name[:55]} {n}"
+
+
+def normalize_library(raw: Any, width: int, height: int) -> dict:
+    """The stored set of named playlists of one display.
+
+    Accepts the older single-playlist format (``{"frames": [...]}``) and turns it into one playlist
+    called "Default"; always returns at least one playlist, with unique ids and unique names.
+    """
+    raw = raw if isinstance(raw, dict) else {}
+    items = raw.get("playlists") if isinstance(raw.get("playlists"), list) else None
+    if items is None:
+        items = [{"name": DEFAULT_PLAYLIST_NAME, "playlist": raw}] if raw.get("frames") else []
+    playlists: list[dict] = []
+    ids: set[str] = set()
+    for item in items[:MAX_PLAYLISTS]:
+        if not isinstance(item, dict):
+            continue
+        pid = _id(item.get("id"))
+        while pid in ids:
+            pid = new_id()
+        ids.add(pid)
+        name = unique_name(
+            clean_playlist_name(item.get("name"), f"Playlist {len(playlists) + 1}"), [p["name"] for p in playlists]
+        )
+        playlists.append({"id": pid, "name": name, "playlist": normalize_playlist(item.get("playlist"), width, height)})
+    if not playlists:
+        playlists.append(
+            {"id": new_id(), "name": DEFAULT_PLAYLIST_NAME, "playlist": default_playlist(width, height)}
+        )
+    return {"version": 2, "playlists": playlists}
+
+
+def find_playlist(library: dict, ref: Any) -> dict | None:
+    """A playlist entry by id, else by name (case-insensitive)."""
+    if not isinstance(ref, str) or not ref.strip():
+        return None
+    ref = ref.strip()
+    for p in library["playlists"]:
+        if p["id"] == ref:
+            return p
+    for p in library["playlists"]:
+        if p["name"].casefold() == ref.casefold():
+            return p
+    return None

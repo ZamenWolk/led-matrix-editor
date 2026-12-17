@@ -30,6 +30,7 @@ HA = "http://localhost:18123"
 # the defaults of the integration (the real topics of the matrice-led firmware)
 FRAME_TOPIC = "matrice-led/image"
 STATUS_TOPIC = "matrice-led/text_sensor/playlist_version/state"
+CONFIG_DIR = (Path(__file__).parent / "config").resolve()
 failures: list[str] = []
 
 
@@ -331,6 +332,83 @@ async def main() -> int:
         await w.call(type="led_playlist/publish", entry_id=entry_id)
         await asyncio.sleep(2)
 
+        # ---- multiple playlists per display
+        r = await w.call(type="led_playlist/get", entry_id=entry_id)
+        pls = r["result"]["playlists"]
+        check("a single 'Default' playlist exists and is the one on the display",
+              len(pls) == 1 and pls[0]["name"] == "Default" and pls[0]["active"], str(pls))
+        default_id = pls[0]["id"]
+        default_frames = len(r["result"]["playlist"]["frames"])
+        r = await w.call(type="led_playlist/playlist_create", entry_id=entry_id, name="Night")
+        check("create a new playlist", r["success"] and r["result"]["playlist_name"] == "Night" and len(r["result"]["playlists"]) == 2, str(r)[:300])
+        night_id = r["result"]["playlist_id"]
+        night = r["result"]["playlist"]
+        night["frames"][0]["background"] = "#0000ff"
+        night["frames"][0]["duration_ms"] = 2000
+        r = await w.call(type="led_playlist/save", entry_id=entry_id, playlist_id=night_id, playlist=night)
+        check("save into a specific playlist", r["success"] and r["result"]["playlist_id"] == night_id)
+        r = await w.call(type="led_playlist/get", entry_id=entry_id, playlist_id=default_id)
+        check("saving Night did not touch Default", len(r["result"]["playlist"]["frames"]) == default_frames)
+        r = await w.call(type="led_playlist/get", entry_id=entry_id, playlist_id="nope")
+        check("unknown playlist id is an error", not r["success"])
+
+        t9 = time.time()
+        async with http.post(f"{HA}/api/services/led_playlist/publish", headers=hdr, json={"playlist": "night"}) as sr:
+            check("service publish by playlist name (case-insensitive)", sr.status == 200, str(sr.status))
+        got = await wait_for(lambda: (p := dev.playlist(t9)) and p, 15)
+        check("device got the 1-frame Night playlist (2 s, blue)",
+              bool(got) and len(got[1]) == 1 and got[1][0]["duration_ms"] == 2000 and count(got[1][0]["raw565"], b"\x00\x1F") > 6000)
+        r = await w.call(type="led_playlist/get", entry_id=entry_id)
+        check("Night is now the active playlist (status + summaries)",
+              r["result"]["status"]["playlist_name"] == "Night" and [p["name"] for p in r["result"]["playlists"] if p["active"]] == ["Night"]
+              and r["result"]["playlist_id"] == night_id, str(r["result"]["status"]))
+        async with http.post(f"{HA}/api/services/led_playlist/publish", headers=hdr, json={"playlist": "does-not-exist"}) as sr:
+            check("service with an unknown playlist is rejected", sr.status >= 400, str(sr.status))
+
+        r = await w.call(type="led_playlist/preview", entry_id=entry_id)
+        check("card default follows the active playlist", r["success"] and r["result"]["playlist_name"] == "Night" and len(r["result"]["frames"]) == 1 and r["result"]["on_display"] is True)
+        r = await w.call(type="led_playlist/preview", entry_id=entry_id, playlist_id="Default")
+        check("card for a playlist that is not on the display says so",
+              r["success"] and r["result"]["frames"] == [] and r["result"]["on_display"] is False and r["result"]["displayed_playlist"] == "Night", str(r)[:300])
+        r = await w.call(type="led_playlist/preview", entry_id=entry_id, playlist_id="Default", source="draft")
+        check("card draft of another playlist renders it", r["success"] and len(r["result"]["frames"]) == default_frames)
+
+        r = await w.call(type="led_playlist/playlist_create", entry_id=entry_id, name="Night", copy_from=night_id)
+        copy_id = r["result"]["playlist_id"]
+        check("duplicate gets a unique name and the same content",
+              r["success"] and r["result"]["playlist_name"] == "Night 2" and r["result"]["playlist"]["frames"][0]["background"] == "#0000ff", str(r)[:300])
+        r = await w.call(type="led_playlist/playlist_rename", entry_id=entry_id, playlist_id=copy_id, name="night")
+        check("rename to an existing name (any case) is made unique", r["success"] and r["result"]["playlist_name"] == "night 2", str(r)[:200])
+        r = await w.call(type="led_playlist/playlist_rename", entry_id=entry_id, playlist_id=night_id, name="Night")
+        check("renaming the active playlist keeps status in step", r["success"] and r["result"]["status"]["playlist_name"] == "Night")
+        r = await w.call(type="led_playlist/playlist_delete", entry_id=entry_id, playlist_id=copy_id)
+        check("delete a playlist", r["success"] and [p["name"] for p in r["result"]["playlists"]] == ["Default", "Night"], str(r)[:300])
+
+        # deleting the playlist that is on the display leaves the display (and its frozen frames) alone
+        r = await w.call(type="led_playlist/playlist_create", entry_id=entry_id, name="Temp")
+        temp_id = r["result"]["playlist_id"]
+        t10 = time.time()
+        r = await w.call(type="led_playlist/publish", entry_id=entry_id, playlist_id=temp_id)
+        check("publish a specific playlist from the editor path", r["success"] and r["result"]["info"]["playlist_name"] == "Temp", str(r)[:300])
+        await wait_for(lambda: dev.playlist(t10), 15)
+        n_before = len(dev.messages)
+        r = await w.call(type="led_playlist/playlist_delete", entry_id=entry_id, playlist_id=temp_id)
+        await asyncio.sleep(1.5)
+        r2 = await w.call(type="led_playlist/get", entry_id=entry_id)
+        check("deleting the active playlist sends nothing and keeps the published frames",
+              r["success"] and len(dev.messages) == n_before and r2["result"]["status"]["frames"] == 1 and not any(p["active"] for p in r2["result"]["playlists"]), str(r2["result"]["status"]))
+        r = await w.call(type="led_playlist/playlist_delete", entry_id=entry_id, playlist_id=night_id)
+        r = await w.call(type="led_playlist/playlist_create", entry_id=entry_id, name="Night")
+        night_id = r["result"]["playlist_id"]
+        check("recreate Night for the restart test", r["success"])
+        # back to Default on the display, so the following sections work on the playlist they expect
+        t11 = time.time()
+        async with http.post(f"{HA}/api/services/led_playlist/publish", headers=hdr, json={"playlist": "Default", "force": True}) as sr:
+            pass
+        await wait_for(lambda: dev.playlist(t11), 15)
+        r = await w.call(type="led_playlist/get", entry_id=entry_id)
+        check("Default is on the display again", r["result"]["status"]["playlist_name"] == "Default" and [p["name"] for p in r["result"]["playlists"] if p["active"]] == ["Default"])
+
         # ---- out of sync -> resend of the FROZEN frames (not a re-render)
         last = (await w.call(type="led_playlist/get", entry_id=entry_id))["result"]["status"]["version"]
         await set_state("sensor.e2e_temp", "5.55")  # would change what a re-render produces
@@ -377,6 +455,9 @@ async def main() -> int:
         if w:
             r = await w.call(type="led_playlist/get", entry_id=entry_id)
             check("published version persisted across restart", r["result"]["status"]["version"] == last, str(r["result"]["status"]))
+            check("playlist library persisted across restart (Default on display, Night saved)",
+                  [(p["name"], p["active"]) for p in r["result"]["playlists"]] == [("Default", True), ("Night", False)]
+                  and r["result"]["status"]["playlist_name"] == "Default", str(r["result"]["playlists"]))
             t5 = time.time()
             await asyncio.sleep(3)
             dev.publish(STATUS_TOPIC, "00000000")
@@ -384,6 +465,49 @@ async def main() -> int:
             check("after restart, a stale display still gets the same frozen playlist", bool(got) and f"{got[0]:08X}" == last, str(got and f"{got[0]:08X}"))
             r = await w.call(type="led_playlist/preview", entry_id=entry_id)
             check("card preview works from persisted frames after restart", r["success"] and len(r["result"]["frames"]) == 2)
+            legacy = (await w.call(type="led_playlist/get", entry_id=entry_id, playlist_id="Default"))["result"]["playlist"]
+            await w.ws.close()
+
+    # ---- storage written by the version without playlists is migrated to one "Default" playlist
+    print("... restarting Home Assistant with the old single-playlist storage")
+    subprocess.run(["docker", "stop", "ledpl-ha"], check=True, capture_output=True)
+    rewrite = (
+        "import json,sys\n"
+        f"p='/config/.storage/led_playlist.{entry_id}'\n"
+        "d=json.load(open(p)); d['data']=json.loads(sys.argv[1]); json.dump(d,open(p,'w'))\n"
+        f"q='/config/.storage/led_playlist.{entry_id}.published'\n"
+        "d=json.load(open(q)); d['data'].pop('playlist_id',None); d['data'].pop('playlist_name',None); json.dump(d,open(q,'w'))\n"
+    )
+    res = subprocess.run(
+        ["docker", "run", "--rm", "--entrypoint", "python3", "-v", f"{CONFIG_DIR}:/config",
+         "ghcr.io/home-assistant/home-assistant:stable", "-c", rewrite, json.dumps(legacy)],
+        capture_output=True, text=True,
+    )
+    check("old-format storage written for the migration test", res.returncode == 0, res.stderr[-300:])
+    subprocess.run(["docker", "start", "ledpl-ha"], check=True, capture_output=True)
+    async with aiohttp.ClientSession() as http:
+        w = None
+        for _ in range(90):
+            try:
+                w = await open_ws(http, token)
+                r = await w.call(type="led_playlist/list")
+                if r.get("success") and r["result"]:
+                    break
+                await w.ws.close()
+            except (aiohttp.ClientError, AssertionError, KeyError):
+                pass
+            w = None
+            await asyncio.sleep(2)
+        check("HA restarted with the old storage", w is not None)
+        if w:
+            r = await w.call(type="led_playlist/get", entry_id=entry_id)
+            pls = r["result"]["playlists"]
+            check("old storage becomes a single 'Default' playlist", len(pls) == 1 and pls[0]["name"] == "Default", str(pls))
+            check("its frames are intact", len(r["result"]["playlist"]["frames"]) == len(legacy["frames"]))
+            check("the previously published frames are attributed to Default (active)",
+                  pls[0]["active"] and r["result"]["status"]["playlist_name"] == "Default" and r["result"]["status"]["version"] == last, str(r["result"]["status"]))
+            r = await w.call(type="led_playlist/playlist_delete", entry_id=entry_id, playlist_id=pls[0]["id"])
+            check("the last playlist cannot be deleted", not r["success"] and "at least one" in str(r), str(r)[:200])
             await w.ws.close()
 
     print(f"\n{len(failures)} failure(s)" if failures else "\nALL PASSED")

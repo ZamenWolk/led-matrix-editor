@@ -50,11 +50,15 @@
   "services": {
     "publish": {
       "name": "Publish playlist",
-      "description": "Render the playlist and send it to the display over MQTT.",
+      "description": "Render a saved playlist and send it to the display over MQTT.",
       "fields": {
         "entry_id": {
           "name": "Display",
           "description": "Leave empty to publish all displays."
+        },
+        "playlist": {
+          "name": "Playlist",
+          "description": "Name of the saved playlist to publish. Leave empty to republish the one already on the display."
         },
         "force": {
           "name": "Force",
