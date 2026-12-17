@@ -156,6 +156,7 @@ class LedDisplay:
         self.images: ImageStore | None = None
         self._lock = asyncio.Lock()
         self._unsub: list[CALLBACK_TYPE] = []
+        self._listeners: list[CALLBACK_TYPE] = []
         self._last_resend = 0.0
         self._sent_at = 0.0
 
@@ -223,6 +224,25 @@ class LedDisplay:
         for unsub in self._unsub:
             unsub()
         self._unsub.clear()
+        self._listeners.clear()
+
+    # ------------------------------------------------------------ listeners
+    @callback
+    def async_add_listener(self, listener: CALLBACK_TYPE) -> CALLBACK_TYPE:
+        """Call ``listener`` when the playlists, the playlist on the display or the sync state change."""
+        self._listeners.append(listener)
+
+        @callback
+        def _remove() -> None:
+            if listener in self._listeners:
+                self._listeners.remove(listener)
+
+        return _remove
+
+    @callback
+    def _changed(self) -> None:
+        for listener in list(self._listeners):
+            listener()
 
     # ------------------------------------------------------------- storage
     @property
@@ -260,6 +280,7 @@ class LedDisplay:
 
     async def _save_library(self) -> None:
         await self.store.async_save(self.library)
+        self._changed()
 
     async def async_set_playlist(self, raw: dict, ref: Any = None) -> dict:
         entry = self.find(ref)
@@ -470,6 +491,7 @@ class LedDisplay:
                 if self.published.playlist_id != entry["id"]:  # same pixels, different playlist: remember which
                     self.published.playlist_id, self.published.playlist_name = entry["id"], entry["name"]
                     await self.published_store.async_save(self.published.to_store())
+                    self._changed()
                 info = self._info(self.published, skipped=True, reason=reason)
                 info.warnings = warnings
                 self._notify(reason, warnings)
@@ -482,6 +504,7 @@ class LedDisplay:
             await self._send(pub)
             self.published = pub
             await self.published_store.async_save(pub.to_store())
+            self._changed()
             _LOGGER.info(
                 "Published playlist %r %08X: %d frames, %d bytes (%s)",
                 entry["name"], version, len(encoded), pub.size_bytes, reason,
@@ -527,6 +550,7 @@ class LedDisplay:
         if version is None:
             return
         self.device_version = version
+        self._changed()
         now = time.monotonic()
         if (
             self.published

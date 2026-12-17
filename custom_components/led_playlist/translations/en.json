@@ -66,5 +66,12 @@
         }
       }
     }
+  },
+  "entity": {
+    "select": {
+      "playlist": {
+        "name": "Playlist"
+      }
+    }
   }
 }

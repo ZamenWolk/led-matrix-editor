@@ -9,6 +9,7 @@ import voluptuous as vol
 from homeassistant.components import frontend, panel_custom
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import config_validation as cv
@@ -25,6 +26,7 @@ type LedPlaylistConfigEntry = ConfigEntry[LedDisplay]
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 FRONTEND_DIR = Path(__file__).parent / "frontend"
+PLATFORMS = [Platform.SELECT]
 SERVICE_PUBLISH = "publish"
 SERVICE_PUBLISH_SCHEMA = vol.Schema(
     {
@@ -84,12 +86,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: LedPlaylistConfigEntry) 
     await display.async_start()
     entry.runtime_data = display
     entry.async_on_unload(entry.add_update_listener(_reload))
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: LedPlaylistConfigEntry) -> bool:
-    entry.runtime_data.async_stop()
-    return True
+    unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if unloaded:
+        entry.runtime_data.async_stop()
+    return unloaded
 
 
 async def _reload(hass: HomeAssistant, entry: ConfigEntry) -> None:

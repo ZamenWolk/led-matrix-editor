@@ -98,8 +98,10 @@ Skipped when the result is identical to what is already published; `force: true`
 automation:
   - trigger: { platform: sun, event: sunset }
     action:
-      - action: led_playlist.publish
-        data: { playlist: Night }
+      - action: select.select_option
+        target: { entity_id: select.hall_display_playlist }
+        data: { option: Night }
+      # or, equivalent: led_playlist.publish with data: { playlist: Night }
 ```
 
 ## Playlists
@@ -109,6 +111,11 @@ delete playlists (a display always keeps at least one). Switching playlists save
 
 - **On display** marks the playlist that was last published. The card and the automatic resend (when the display
   reports a different version) follow it: they replay its frozen frames, whatever you are editing.
+- **Entity:** each display gets a `select` entity (named "Playlist", e.g. `select.<display>_playlist`). Its options
+  are the playlist names and its state is the playlist on the display. Choosing an option publishes that playlist
+  (templates evaluated at that moment, like the service), so it works in dashboards, scripts and voice assistants.
+  Attributes: `version`, `published_at`, `frames`, `device_version`, `in_sync`. The state is empty until something is
+  published, or after the playlist on the display was deleted.
 - Deleting the playlist that is on the display does not change the display; it keeps showing it until you publish
   another one.
 - Existing single-playlist setups are migrated on first start: the playlist becomes "Default" and stays on the display.
