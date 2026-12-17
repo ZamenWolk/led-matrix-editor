@@ -18,7 +18,7 @@ pkg = types.ModuleType("lp")
 pkg.__path__ = [str(PKG_DIR)]
 sys.modules["lp"] = pkg
 
-from lp import encoding, fonts, images as imglib, model, renderer  # noqa: E402
+from lp import encoding, fonts, images as imglib, mdi as mdilib, model, renderer  # noqa: E402
 
 W, H = 128, 64
 DATA = ROOT / "dev" / "data"
@@ -30,6 +30,8 @@ registry = fonts.FontRegistry([("fonts", FONTS_DIR)])
 IMAGES_DIR = DATA / "images"
 IMAGES_DIR.mkdir(exist_ok=True)
 images = imglib.ImageStore(IMAGES_DIR)
+# Material icons: copy hass_frontend/static/mdi from a HA install to dev/data/mdi to enable them here
+mdi = mdilib.MdiIcons(DATA / "mdi" if (DATA / "mdi" / "iconMetadata.json").exists() else None)
 
 STATES = {
     "sensor.outdoor_temp": ("21.37", {"unit_of_measurement": "°C"}),
@@ -78,10 +80,10 @@ status = {"version": None, "published_at": None, "frames": 0, "bytes": 0, "encod
 def resolve(frame):
     texts, errors = {}, {}
     for layer in frame["layers"]:
-        if layer["type"] not in ("text", "image") or not layer["visible"]:
+        if layer["type"] not in ("text", "image", "icon") or not layer["visible"]:
             continue
         fb = layer["fallback"]
-        src = layer["text"] if layer["type"] == "text" else layer["path"]
+        src = {"text": layer.get("text"), "image": layer.get("path"), "icon": layer.get("icon")}[layer["type"]]
         if not model.has_template(src):
             texts[layer["id"]] = src
             continue
@@ -100,8 +102,8 @@ def resolve(frame):
 def render_frame(frame):
     frame = model.normalize_frame(frame, W, H)
     texts, errors = resolve(frame)
-    res = renderer.render_for_preview(frame, texts, registry, (W, H), images)
-    resolved = {k: v for k, v in texts.items() if model.has_template(next(l.get("text") or l.get("path") or "" for l in frame["layers"] if l["id"] == k))}
+    res = renderer.render_for_preview(frame, texts, registry, (W, H), images, mdi)
+    resolved = {k: v for k, v in texts.items() if model.has_template(next(l.get("text") or l.get("path") or l.get("icon") or "" for l in frame["layers"] if l["id"] == k))}
     resolved.update(res["used"])
     return {"png": res["png"], "boxes": res["boxes"], "errors": {**errors, **res["image_warnings"]}, "resolved": resolved}
 
@@ -112,7 +114,7 @@ def publish(entry, force=False):
     raws, enc = [], []
     for f in playlist["frames"]:
         texts, _ = resolve(f)
-        img, _b = renderer.render_frame(f, texts, registry, (W, H), images)
+        img, _b = renderer.render_frame(f, texts, registry, (W, H), images, None, None, mdi)
         raw, e, payload = renderer.encode_frame_for_device(img)
         raws.append((raw, f["duration_ms"]))
         enc.append((e, payload, f["duration_ms"]))
@@ -140,7 +142,8 @@ async def handle_ws(request):
         elif t == "get":
             res = {"title": "Dev display", "width": W, "height": H, **result(find(msg.get("playlist_id"))),
                    "fonts": registry.list(), "fonts_dir": str(FONTS_DIR),
-                   "images": images.list(), "images_dir": str(IMAGES_DIR), "weather_roles": imglib.WEATHER_ROLES}
+                   "images": images.list(), "images_dir": str(IMAGES_DIR), "weather_roles": imglib.WEATHER_ROLES,
+                   "icons_available": mdi.available}
         elif t == "save":
             entry = find(msg.get("playlist_id"))
             entry["playlist"] = model.normalize_playlist(msg["playlist"], W, H)
@@ -183,6 +186,8 @@ async def handle_ws(request):
             res = publish(entry, msg.get("force", False))
         elif t == "fonts":
             res = {"fonts": registry.scan() if msg.get("rescan") else registry.list(), "fonts_dir": str(FONTS_DIR)}
+        elif t == "icon_search":
+            res = {"available": mdi.available, "icons": mdi.search(msg.get("query", ""))}
         elif t == "images":
             res = {"images": images.list(), "images_dir": str(IMAGES_DIR)}
         elif t == "image_palette":

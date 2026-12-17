@@ -43,6 +43,7 @@ from .const import (
 )
 from .fonts import FontRegistry, download_google_font
 from .images import WEATHER_ROLES, ImageStore
+from .mdi import MdiIcons, frontend_mdi_dir
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -154,6 +155,7 @@ class LedDisplay:
         self.device_version: int | None = None
         self.fonts: FontRegistry | None = None
         self.images: ImageStore | None = None
+        self.mdi: MdiIcons | None = None
         self._lock = asyncio.Lock()
         self._unsub: list[CALLBACK_TYPE] = []
         self._listeners: list[CALLBACK_TYPE] = []
@@ -199,12 +201,12 @@ class LedDisplay:
 
     # ------------------------------------------------------------ lifecycle
     async def async_start(self) -> None:
-        def _init_dirs() -> tuple[FontRegistry, ImageStore]:
+        def _init_dirs() -> tuple[FontRegistry, ImageStore, MdiIcons]:
             self.fonts_dir.mkdir(parents=True, exist_ok=True)
             self.images_dir.mkdir(parents=True, exist_ok=True)
-            return FontRegistry(self._font_roots()), ImageStore(self.images_dir)
+            return FontRegistry(self._font_roots()), ImageStore(self.images_dir), MdiIcons(frontend_mdi_dir())
 
-        self.fonts, self.images = await self.hass.async_add_executor_job(_init_dirs)
+        self.fonts, self.images, self.mdi = await self.hass.async_add_executor_job(_init_dirs)
         self.library = model.normalize_library(await self.store.async_load(), self.width, self.height)
 
         pub = Published.from_store(await self.published_store.async_load())
@@ -351,6 +353,8 @@ class LedDisplay:
                 continue
             if layer["type"] == "text":
                 out, err = self.render_text(layer["text"], layer["fallback"])
+            elif layer["type"] == "icon":
+                out, err = self.render_text(layer["icon"], layer["fallback"], check_bad=False)
             elif layer["type"] == "image":
                 # a path may legitimately contain "unknown" (unknown.png): a missing file is handled by
                 # the renderer, only a failing template needs the fallback here
@@ -368,7 +372,7 @@ class LedDisplay:
         frame = model.normalize_frame(frame, self.width, self.height)
         texts, errors = self.resolve_texts(frame)
         result = await self.hass.async_add_executor_job(
-            renderer.render_for_preview, frame, texts, self.fonts, self.size, self.images
+            renderer.render_for_preview, frame, texts, self.fonts, self.size, self.images, self.mdi
         )
         resolved = {k: texts[k] for k in texts if model.has_template(_layer_text(frame, k))}
         resolved.update(result["used"])  # image layers: the file finally drawn (after the fallback)
@@ -414,7 +418,7 @@ class LedDisplay:
         for n, (frame, frame_texts) in enumerate(zip(frames, texts, strict=True), 1):
             image_warnings: dict[str, str] = {}
             img, _ = renderer.render_frame(
-                frame, frame_texts, self.fonts, self.size, self.images, image_warnings
+                frame, frame_texts, self.fonts, self.size, self.images, image_warnings, None, self.mdi
             )
             for layer_id, msg in image_warnings.items():
                 name = next(l["name"] for l in frame["layers"] if l["id"] == layer_id)
@@ -585,6 +589,13 @@ class LedDisplay:
             "status_topic": self.conf.get(CONF_STATUS_TOPIC) or None,
         }
 
+    # ----------------------------------------------------------------- icons
+    async def async_icons_available(self) -> bool:
+        return await self.hass.async_add_executor_job(lambda: self.mdi.available)
+
+    async def async_icon_search(self, query: str) -> list[dict[str, str]]:
+        return await self.hass.async_add_executor_job(self.mdi.search, query)
+
     # ---------------------------------------------------------------- images
     async def async_list_images(self, rescan: bool = False) -> list[dict]:
         return await self.hass.async_add_executor_job(self.images.list)
@@ -626,6 +637,10 @@ class LedDisplay:
 
 def _layer_text(frame: dict, layer_id: str) -> str:
     return next(
-        (layer.get("text") or layer.get("path") or "" for layer in frame["layers"] if layer["id"] == layer_id),
+        (
+            layer.get("text") or layer.get("path") or layer.get("icon") or ""
+            for layer in frame["layers"]
+            if layer["id"] == layer_id
+        ),
         "",
     )

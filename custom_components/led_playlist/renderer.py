@@ -14,6 +14,8 @@ from .encoding import (
     rgb_to_rgb565_be,
 )
 from .images import recolor, resize_image, target_size
+from .mdi import normalize_name
+from .svgpath import PathError, rasterize
 from .model import PNG_PREFIX
 
 
@@ -118,6 +120,39 @@ def render_image_layer(
     return canvas, [layer["x"], layer["y"], im.width, im.height]
 
 
+def render_icon_layer(
+    layer: dict, name: str, mdi, size: tuple[int, int], warnings: dict[str, str], used: dict[str, str]
+) -> tuple[Image.Image, list[int]] | None:
+    """Draw a Material Design icon (a single-colour glyph) on a transparent canvas."""
+    if mdi is None:
+        return None
+    path = mdi.path(name)
+    chosen = name
+    if path is None and layer["fallback"]:
+        path = mdi.path(layer["fallback"])
+        if path is not None:
+            chosen = layer["fallback"]
+            warnings[layer["id"]] = f"icon {name!r} not found, used fallback {chosen!r}"
+    if path is None:
+        warnings[layer["id"]] = (
+            f"icon {name!r} not found, layer left out" if mdi.available else "Material icons are not available here"
+        )
+        return None
+    try:
+        mask = rasterize(path, layer["size"])
+    except PathError as err:
+        warnings[layer["id"]] = f"icon {chosen!r} cannot be drawn ({err})"
+        return None
+    if not layer["antialias"]:
+        mask = mask.point(lambda a: 255 if a >= 128 else 0)
+    used[layer["id"]] = "mdi:" + (normalize_name(chosen) or chosen)
+    glyph = Image.new("RGBA", mask.size, hex_to_rgb(layer["color"]) + (255,))
+    glyph.putalpha(mask)
+    canvas = Image.new("RGBA", size, (0, 0, 0, 0))
+    canvas.paste(glyph, (layer["x"], layer["y"]))
+    return canvas, [layer["x"], layer["y"], layer["size"], layer["size"]]
+
+
 def render_frame(
     frame: dict,
     texts: dict[str, str],
@@ -126,6 +161,7 @@ def render_frame(
     images=None,
     warnings: dict[str, str] | None = None,
     used: dict[str, str] | None = None,
+    mdi=None,
 ) -> tuple[Image.Image, dict[str, list[int]]]:
     """Return (RGB image at full 8-bit precision, layer id -> box).
 
@@ -145,6 +181,12 @@ def render_frame(
             canvas, box = render_text_layer(layer, text, fonts, size)
             boxes[layer["id"]] = box
             img.alpha_composite(canvas)
+        elif layer["type"] == "icon":
+            result = render_icon_layer(layer, texts.get(layer["id"], layer["icon"]), mdi, size, warnings, used)
+            if result:
+                canvas, box = result
+                boxes[layer["id"]] = box
+                img.alpha_composite(canvas)
         elif layer["type"] == "image":
             result = render_image_layer(layer, texts.get(layer["id"], layer["path"]), images, size, warnings, used)
             if result:
@@ -177,10 +219,10 @@ def encode_frame_for_device(img: Image.Image) -> tuple[bytes, int, bytes]:
 
 
 def render_for_preview(
-    frame: dict, texts: dict[str, str], fonts, size: tuple[int, int], images=None
+    frame: dict, texts: dict[str, str], fonts, size: tuple[int, int], images=None, mdi=None
 ) -> dict[str, Any]:
     warnings: dict[str, str] = {}
     used: dict[str, str] = {}
-    img, boxes = render_frame(frame, texts, fonts, size, images, warnings, used)
+    img, boxes = render_frame(frame, texts, fonts, size, images, warnings, used, mdi)
     raw = to_raw565(img)
     return {"png": png_data_uri(device_view(raw, size)), "boxes": boxes, "image_warnings": warnings, "used": used}

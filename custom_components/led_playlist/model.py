@@ -145,6 +145,22 @@ def new_image_layer(path: str = "") -> dict:
     }
 
 
+def new_icon_layer(icon: str = "mdi:weather-sunny") -> dict:
+    return {
+        "id": new_id(),
+        "type": "icon",
+        "name": "Icon",
+        "visible": True,
+        "icon": icon,
+        "fallback": "mdi:help-circle-outline",
+        "size": 16,
+        "color": "#ffffff",
+        "x": 0,
+        "y": 0,
+        "antialias": True,
+    }
+
+
 def new_frame(width: int, height: int, name: str = "Frame") -> dict:
     return {
         "id": new_id(),
@@ -190,6 +206,17 @@ def normalize_layer(raw: Any, width: int, height: int) -> dict | None:
             wrap=bool(raw.get("wrap", True)),
             line_spacing=_int(raw.get("line_spacing"), 0, -20, 100),
             fallback=_str(raw.get("fallback"), DEFAULT_FALLBACK, 200),
+        )
+        return base
+    if kind == "icon":
+        base.update(
+            icon=_str(raw.get("icon"), "", 300),
+            fallback=_str(raw.get("fallback"), "mdi:help-circle-outline", 300),
+            size=_int(raw.get("size"), 16, 6, 256),
+            color=_color(raw.get("color"), "#ffffff"),
+            x=_int(raw.get("x"), 0, -2048, 2048),
+            y=_int(raw.get("y"), 0, -2048, 2048),
+            antialias=bool(raw.get("antialias", True)),
         )
         return base
     if kind == "image":

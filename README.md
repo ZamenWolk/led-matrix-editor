@@ -10,6 +10,8 @@ It is a custom integration (backend) with a sidebar editor panel and a Lovelace 
   - **Pixel layers**: pencil, eraser, flood fill, colour picker, brush size, undo/redo
   - **Text layers**: Home Assistant **templates** (`{{ states('sensor.x') }}`, `now()`, `{% if %}`...),
     font, size, colour, alignment, wrapping, crisp or anti-aliased
+  - **Icon layers**: any of the ~7,400 **Material Design Icons** (`mdi:thermometer`...), one colour, any size,
+    crisp or anti-aliased, with a search picker; the name can be a template
   - **Image layers**: PNG/GIF/JPEG/BMP/WebP from `<config>/led_playlist/images/` (upload in the editor or copy files),
     integer scale (nearest neighbour), **per-colour recolouring**, and a **templated path**
 - **Fonts**: download from **Google Fonts** in one click, or copy `.ttf` / `.otf` files into
@@ -119,6 +121,25 @@ delete playlists (a display always keeps at least one). Switching playlists save
 - Deleting the playlist that is on the display does not change the display; it keeps showing it until you publish
   another one.
 - Existing single-playlist setups are migrated on first start: the playlist becomes "Default" and stays on the display.
+
+## Icon layers (Material Design Icons)
+
+An icon layer draws a Material Design Icon in one colour. Nothing is downloaded: Home Assistant already ships the
+whole set with its frontend (`hass_frontend/static/mdi`), and the integration draws the icon's SVG path itself, so
+there is no extra dependency. Use **+ Icon**, then type a name (`mdi:weather-sunny`) or search by name or keyword
+(`thermometer`, `wifi`, `battery`) and click a result.
+
+- **Size** is 6 to 256 px (the icon fills a square box); **Anti-aliased** blends the rim with the background (best
+  for thin strokes), unticked gives hard-edged pixels.
+- The name can be a **template**, frozen at publish like text: `mdi:{{ 'weather-' ~ states('weather.home') }}`, or
+  an entity's own icon: `{{ state_attr('sensor.kitchen_temp', 'icon') }}` (only icons set as an attribute; icons that
+  the dashboard derives from a device class are not available to templates).
+- An unknown name uses the **fallback icon** (default `mdi:help-circle-outline`) and warns, like a failing text template.
+- Icons are one colour. For a multi-colour picture (a weather icon with a yellow sun and a blue cloud) use an image layer.
+- Icons are 24x24 vector art. Below 16 px thin strokes get hard to read on an LED panel; the filled variants
+  (not the `-outline` ones) are the clearest at small sizes.
+- If your Home Assistant build does not contain the icon files, the layer says "Material icons are not available" and
+  the rest keeps working.
 
 ## Image layers and weather icons
 

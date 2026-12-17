@@ -179,6 +179,7 @@ class LedPlaylistPanel extends HTMLElement {
     this.images = res.images || [];
     this.imagesDir = res.images_dir || "";
     this.roles = res.weather_roles || {};
+    this.iconsAvailable = res.icons_available !== false;
     this.frameIdx = 0;
     this.layerId = null;
     this.pix.clear();
@@ -293,7 +294,7 @@ class LedPlaylistPanel extends HTMLElement {
         <aside id="props">
           <div class="sec" id="frameProps"></div>
           <div class="sec"><h4>Layers (top first)</h4><div id="layerList" style="display:flex;flex-direction:column;gap:4px"></div>
-            <div class="row"><button id="addPixels">+ Pixels</button><button id="addText">+ Text</button><button id="addImage">+ Image</button><button id="fontsBtn">Fonts…</button><button id="imagesBtn">Images…</button></div></div>
+            <div class="row"><button id="addPixels">+ Pixels</button><button id="addText">+ Text</button><button id="addImage">+ Image</button><button id="addIcon" title="Material Design Icon (single colour)">+ Icon</button><button id="fontsBtn">Fonts…</button><button id="imagesBtn">Images…</button></div></div>
           <div class="sec" id="layerProps"></div>
         </aside>
       </main>
@@ -328,6 +329,7 @@ class LedPlaylistPanel extends HTMLElement {
     $("addPixels").onclick = () => this._addLayer("pixels");
     $("addText").onclick = () => this._addLayer("text");
     $("addImage").onclick = () => this._addLayer("image");
+    $("addIcon").onclick = () => this._addLayer("icon");
     $("imagesBtn").onclick = () => this._openImages();
     $("fontsBtn").onclick = () => this._openFonts();
     $("tools").addEventListener("click", (e) => { const t = e.target.closest("[data-tool]"); if (t) this._setTool(t.dataset.tool); });
@@ -570,7 +572,7 @@ class LedPlaylistPanel extends HTMLElement {
     const rows = [...f.layers].reverse().map((l) => `
       <div class="layer ${l.id === this.layerId ? "sel" : ""} ${l.visible ? "" : "hidden"}" data-id="${l.id}">
         <button data-act="vis" title="Show / hide">${l.visible ? "&#128065;" : "&ndash;"}</button>
-        <span class="nm">${{ text: "T ", image: "&#9654; ", pixels: "&#9638; " }[l.type] || ""}${esc(l.name)}</span>
+        <span class="nm">${{ text: "T ", image: "&#9654; ", icon: "&#9733; ", pixels: "&#9638; " }[l.type] || ""}${esc(l.name)}</span>
         <button data-act="up" title="Move up">&uarr;</button><button data-act="down" title="Move down">&darr;</button>
         <button data-act="dup" title="Duplicate">&#10064;</button><button data-act="del" title="Delete">&times;</button>
       </div>`);
@@ -589,6 +591,7 @@ class LedPlaylistPanel extends HTMLElement {
       return;
     }
     if (l.type === "image") { this._renderImageProps(l); return; }
+    if (l.type === "icon") { this._renderIconProps(l); return; }
     const fonts = this._fontOptions(l.font);
     const num = (k, label, min, max) => `<label>${label}<input type="number" data-scope="layer" data-k="${k}" min="${min}" max="${max}" value="${l[k]}"></label>`;
     const opt = (k, v, t) => `<option value="${v}" ${l[k] === v ? "selected" : ""}>${t}</option>`;
@@ -649,6 +652,9 @@ class LedPlaylistPanel extends HTMLElement {
     if (l.type === "text") {
       out.className = warn ? "err" : "hint";
       out.textContent = (warn ? "Warning: " + warn + "\n" : "") + (shown !== undefined ? "Renders now as: " + shown + "  (frozen on the display when you publish)" : "");
+    } else if (l.type === "icon") {
+      out.className = warn ? "err" : "hint";
+      out.textContent = (warn ? "Warning: " + warn + "\n" : "") + (shown !== undefined && !(warn && warn.includes("left out")) ? "Using icon: " + shown + "  (evaluated when you publish)" : "");
     } else if (l.type === "image") {
       out.className = warn ? "err" : "hint";
       const box = this.boxes[l.id];
@@ -666,6 +672,44 @@ class LedPlaylistPanel extends HTMLElement {
     this._palPath = path;
     try { this._palette = (await this._ws("image_palette", { entry_id: this.entryId, path })).palette; } catch (_) { this._palette = []; }
     this._renderRecolor();
+  }
+  _renderIconProps(l) {
+    const num = (k, label, min, max) => `<label>${label}<input type="number" data-scope="layer" data-k="${k}" min="${min}" max="${max}" step="1" value="${l[k]}"></label>`;
+    this.$("layerProps").innerHTML = `<h4>Icon layer</h4>
+      <label class="hint">Name<input type="text" data-scope="layer" data-k="name" value="${esc(l.name)}" style="width:100%"></label>
+      <label class="hint">Icon (<code>mdi:name</code>; template allowed)<input type="text" data-scope="layer" data-k="icon" value="${esc(l.icon)}" style="width:100%" placeholder="mdi:thermometer or {{ state_attr('sensor.x', 'icon') }}"></label>
+      <label class="hint">Search Material Design Icons<input type="search" id="iconQ" placeholder="weather, thermometer, wifi..." style="width:100%" ${this.iconsAvailable ? "" : "disabled"}></label>
+      <div id="iconRes" style="display:flex;flex-wrap:wrap;gap:4px;max-height:170px;overflow:auto">${this.iconsAvailable ? "" : `<span class="hint">Material icons are not available on this Home Assistant.</span>`}</div>
+      <label class="hint" title="Used when the template fails or the icon does not exist">Fallback icon<input type="text" data-scope="layer" data-k="fallback" value="${esc(l.fallback)}" style="width:100%" placeholder="mdi:help-circle-outline"></label>
+      <div id="tplout" class="hint"></div>
+      <div class="row">${num("size", "Size (px)", 6, 256)}${num("x", "X", -2048, 2048)}${num("y", "Y", -2048, 2048)}
+        <label>Colour<input type="color" data-scope="layer" data-k="color" value="${l.color}"></label></div>
+      <label class="inline"><input type="checkbox" data-scope="layer" data-k="antialias" ${l.antialias ? "checked" : ""}> Anti-aliased</label>
+      <div class="hint">One colour per icon. Thin strokes look better anti-aliased; untick it for hard-edged pixels. For a multi-colour picture use an image layer. An entity's own icon: <code>{{ state_attr('sensor.x', 'icon') }}</code>.</div>`;
+    const q = this.$("iconQ");
+    let timer = 0;
+    const run = async () => {
+      const res = this.$("iconRes");
+      const text = q.value.trim();
+      if (!text) { res.innerHTML = ""; return; }
+      try {
+        const r = await this._ws("icon_search", { entry_id: this.entryId, query: text });
+        if (q.value.trim() !== text) return; // a newer query is already running
+        res.innerHTML = r.icons.length
+          ? r.icons.map((i) => `<button data-icon="${esc(i.name)}" title="${esc(i.name)}" style="padding:4px"><svg viewBox="0 0 24 24" width="26" height="26"><path d="${esc(i.path)}" fill="currentColor"></path></svg></button>`).join("")
+          : `<span class="hint">No icon found.</span>`;
+      } catch (e) { res.innerHTML = `<span class="hint">${esc(errText(e))}</span>`; }
+    };
+    q.oninput = () => { clearTimeout(timer); timer = setTimeout(run, 250); };
+    this.$("iconRes").onclick = (e) => {
+      const b = e.target.closest("[data-icon]");
+      const lay = this.layer;
+      if (!b || !lay || lay.type !== "icon") return;
+      this._mutate(`pick:${lay.id}:icon`, () => { lay.icon = "mdi:" + b.dataset.icon; }, { immediate: true });
+      this.shadowRoot.querySelector('#layerProps [data-k="icon"]').value = lay.icon;
+      this._requestRender(true);
+    };
+    this._updateLayerFeedback();
   }
   _renderImageProps(l) {
     const num = (k, label, min, max, step = 1) => `<label>${label}<input type="number" data-scope="layer" data-k="${k}" min="${min}" max="${max}" step="${step}" value="${l[k]}"></label>`;
@@ -754,7 +798,7 @@ class LedPlaylistPanel extends HTMLElement {
         if (b && v !== "scale") this._mutate(`${scope}:${obj.id}:size`, () => { obj.w = Math.max(1, Math.min(1024, b[2])); obj.h = Math.max(1, Math.min(1024, b[3])); });
         this._renderImageProps(obj);
       }
-      if (k === "background" || k === "font" || k === "path" || k === "fallback" || k === "fit" || k === "resize") this._requestRender(true);
+      if (k === "background" || k === "font" || k === "path" || k === "icon" || k === "fallback" || k === "fit" || k === "resize") this._requestRender(true);
     });
     props.addEventListener("click", (e) => {
       const b = e.target.closest("button");
@@ -789,7 +833,9 @@ class LedPlaylistPanel extends HTMLElement {
   /* --------------------------------------------------------------- layers */
   _addLayer(type, silent = false) {
     if (!silent) this._pushUndo();
-    const l = type === "image"
+    const l = type === "icon"
+      ? { id: uid(), type, name: "Icon", visible: true, icon: "mdi:weather-sunny", fallback: "mdi:help-circle-outline", size: 16, color: "#ffffff", x: 0, y: 0, antialias: true }
+      : type === "image"
       ? { id: uid(), type, name: "Image", visible: true, path: "weather/sunny.png", fallback: "", x: 0, y: 0, fit: "scale", scale: 1, w: 32, h: 32, resize: "crisp", tolerance: 40, recolor: {} }
       : type === "pixels"
       ? (() => { const c = document.createElement("canvas"); c.width = this.w; c.height = this.h; return { id: uid(), type, name: "Pixels", visible: true, png: c.toDataURL("image/png") }; })()
@@ -931,7 +977,7 @@ class LedPlaylistPanel extends HTMLElement {
     const layers = [...this.frame.layers].reverse();
     for (const l of layers) {
       const b = this.boxes[l.id];
-      if ((l.type === "text" || l.type === "image") && l.visible && b && x >= b[0] && x < b[0] + b[2] && y >= b[1] && y < b[1] + Math.max(b[3], 1)) return l;
+      if ((l.type === "text" || l.type === "image" || l.type === "icon") && l.visible && b && x >= b[0] && x < b[0] + b[2] && y >= b[1] && y < b[1] + Math.max(b[3], 1)) return l;
     }
     return null;
   }
@@ -1012,7 +1058,7 @@ class LedPlaylistPanel extends HTMLElement {
     if (tools[e.key.toLowerCase()]) return this._setTool(tools[e.key.toLowerCase()]);
     const l = this.layer;
     const d = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
-    if (d && l && (l.type === "text" || l.type === "image")) {
+    if (d && l && (l.type === "text" || l.type === "image" || l.type === "icon")) {
       e.preventDefault();
       const s = e.shiftKey ? 8 : 1;
       this._mutate(`nudge:${l.id}`, () => { l.x += d[0] * s; l.y += d[1] * s; });
