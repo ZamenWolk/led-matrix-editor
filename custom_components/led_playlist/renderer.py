@@ -13,6 +13,7 @@ from .encoding import (
     rgb565_be_to_rgb,
     rgb_to_rgb565_be,
 )
+from .images import recolor, scale_nearest
 from .model import PNG_PREFIX
 
 
@@ -92,10 +93,44 @@ def render_text_layer(
     return canvas, [layer["x"], layer["y"], box_w, box_h]
 
 
+def render_image_layer(
+    layer: dict, path: str, images, size: tuple[int, int], warnings: dict[str, str], used: dict[str, str]
+) -> tuple[Image.Image, list[int]] | None:
+    """Draw one image layer on a transparent canvas; (canvas, [x, y, w, h]) or None if nothing to draw."""
+    if images is None:
+        return None
+    im = images.load(path)
+    chosen = path
+    if im is None and layer["fallback"]:
+        im = images.load(layer["fallback"])
+        if im is not None:
+            chosen = layer["fallback"]
+            warnings[layer["id"]] = f"image {path!r} not found, used fallback {chosen!r}"
+    if im is None:
+        warnings[layer["id"]] = f"image {path!r} not found, layer left out"
+        return None
+    used[layer["id"]] = chosen
+    im = scale_nearest(recolor(im, layer["recolor"], layer["tolerance"]), layer["scale"])
+    canvas = Image.new("RGBA", size, (0, 0, 0, 0))
+    canvas.paste(im, (layer["x"], layer["y"]))
+    return canvas, [layer["x"], layer["y"], im.width, im.height]
+
+
 def render_frame(
-    frame: dict, texts: dict[str, str], fonts, size: tuple[int, int]
+    frame: dict,
+    texts: dict[str, str],
+    fonts,
+    size: tuple[int, int],
+    images=None,
+    warnings: dict[str, str] | None = None,
+    used: dict[str, str] | None = None,
 ) -> tuple[Image.Image, dict[str, list[int]]]:
-    """Return (RGB image at full 8-bit precision, text layer id -> box)."""
+    """Return (RGB image at full 8-bit precision, layer id -> box).
+
+    ``warnings`` / ``used`` are optional out-parameters: image problems per layer id, and the image
+    path finally used (after the fallback) per layer id."""
+    warnings = {} if warnings is None else warnings
+    used = {} if used is None else used
     img = Image.new("RGBA", size, hex_to_rgb(frame["background"]) + (255,))
     boxes: dict[str, list[int]] = {}
     for layer in frame["layers"]:
@@ -108,6 +143,12 @@ def render_frame(
             canvas, box = render_text_layer(layer, text, fonts, size)
             boxes[layer["id"]] = box
             img.alpha_composite(canvas)
+        elif layer["type"] == "image":
+            result = render_image_layer(layer, texts.get(layer["id"], layer["path"]), images, size, warnings, used)
+            if result:
+                canvas, box = result
+                boxes[layer["id"]] = box
+                img.alpha_composite(canvas)
     return img.convert("RGB"), boxes
 
 
@@ -134,8 +175,10 @@ def encode_frame_for_device(img: Image.Image) -> tuple[bytes, int, bytes]:
 
 
 def render_for_preview(
-    frame: dict, texts: dict[str, str], fonts, size: tuple[int, int]
+    frame: dict, texts: dict[str, str], fonts, size: tuple[int, int], images=None
 ) -> dict[str, Any]:
-    img, boxes = render_frame(frame, texts, fonts, size)
+    warnings: dict[str, str] = {}
+    used: dict[str, str] = {}
+    img, boxes = render_frame(frame, texts, fonts, size, images, warnings, used)
     raw = to_raw565(img)
-    return {"png": png_data_uri(device_view(raw, size)), "boxes": boxes}
+    return {"png": png_data_uri(device_view(raw, size)), "boxes": boxes, "image_warnings": warnings, "used": used}

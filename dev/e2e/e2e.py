@@ -277,6 +277,60 @@ async def main() -> int:
         notes = (await w.call(type="persistent_notification/get"))["result"]
         check("notification dismissed once warnings are gone", not any(n["notification_id"] == nid for n in notes))
 
+        # ---- image layers: weather icons, templated path, recolor, frozen at publish
+        r = await w.call(type="led_playlist/install_weather_icons", entry_id=entry_id)
+        check("starter weather icons installed", r["success"] and r["result"]["installed"] == 16, str(r)[:200])
+        r = await w.call(type="led_playlist/images", entry_id=entry_id)
+        check("images listed (16, 16x16)", r["success"] and len(r["result"]["images"]) == 16 and all(i["w"] == 16 for i in r["result"]["images"]))
+        r = await w.call(type="led_playlist/image_palette", entry_id=entry_id, path="weather/rainy.png")
+        check("palette of rainy = cloud + rain", r["success"] and set(r["result"]["palette"]) == {"#b4bec8", "#2878ff"}, str(r)[:200])
+        r = await w.call(type="led_playlist/image_upload", entry_id=entry_id, name="../evil.png", data="aGk=")
+        check("upload with path traversal is rejected", not r["success"])
+        r = await w.call(type="led_playlist/image_upload", entry_id=entry_id, name="x.png", data="aGk=")
+        check("upload of a non-image is rejected", not r["success"])
+
+        await set_state("weather.e2e", "sunny")
+        playlist = (await w.call(type="led_playlist/get", entry_id=entry_id))["result"]["playlist"]
+        img = model.new_image_layer("weather/{{ states('weather.e2e') }}.png")
+        img["fallback"] = "weather/unknown.png"
+        img["recolor"] = {"#ffc800": "#0000ff", "#b4bec8": "#00ffff"}  # sun -> blue, cloud -> cyan
+        playlist["frames"][1]["layers"].append(img)
+        r = await w.call(type="led_playlist/render_frame", entry_id=entry_id, frame=playlist["frames"][1])
+        check("image template resolves to weather/sunny.png", r["success"] and r["result"]["resolved"].get(img["id"]) == "weather/sunny.png", str(r)[:300])
+        t6 = time.time()
+        r = await w.call(type="led_playlist/publish", entry_id=entry_id, playlist=playlist)
+        check("publish with image layer ok, no warnings", r["success"] and not r["result"]["info"]["warnings"], str(r)[:300])
+        got = await wait_for(lambda: (p := dev.playlist(t6)) and p, 15)
+        check("device got the playlist with the image", bool(got))
+
+        def count(raw: bytes, px: bytes) -> int:
+            return sum(1 for i in range(0, len(raw), 2) if raw[i : i + 2] == px)
+
+        sunny = got[1][1]["raw565"] if got else b""
+        check("sun is recoloured blue in the published frame", count(sunny, b"\x00\x1F") > 20, f"blue px={count(sunny, b'\x00\x1F')}")
+        check("no original sun yellow left", count(sunny, b"\xFE\x40") == 0)
+
+        n_before = len(dev.messages)
+        await set_state("weather.e2e", "rainy")
+        await asyncio.sleep(6)
+        check("weather change sends nothing (frozen)", len(dev.messages) == n_before)
+        t7 = time.time()
+        r = await w.call(type="led_playlist/publish", entry_id=entry_id)
+        got = await wait_for(lambda: (p := dev.playlist(t7)) and p, 15)
+        rainy = got[1][1]["raw565"] if got else b""
+        check("explicit publish picks the rainy icon: cloud cyan, no sun", bool(got) and count(rainy, b"\x07\xFF") > 20 and count(rainy, b"\x00\x1F") == 0, f"cyan={count(rainy, b'\x07\xFF')}")
+
+        await set_state("weather.e2e", "tornado-x")
+        t8 = time.time()
+        r = await w.call(type="led_playlist/publish", entry_id=entry_id)
+        check("unknown weather state falls back to unknown.png with a warning",
+              r["success"] and any("fallback" in x for x in r["result"]["info"]["warnings"]), str(r["result"]["info"]))
+        await wait_for(lambda: dev.playlist(t8), 15)
+        # leave a clean state so the notification does not linger and later checks see no warnings
+        await set_state("weather.e2e", "sunny")
+        await w.call(type="led_playlist/publish", entry_id=entry_id)
+        await asyncio.sleep(2)
+
         # ---- out of sync -> resend of the FROZEN frames (not a re-render)
         last = (await w.call(type="led_playlist/get", entry_id=entry_id))["result"]["status"]["version"]
         await set_state("sensor.e2e_temp", "5.55")  # would change what a re-render produces

@@ -1,0 +1,215 @@
+"""Image files for image layers: safe lookup, palette extraction and recolouring (hass-free).
+
+Images live in one folder (``<config>/led_playlist/images``). A layer refers to them by a relative
+path, which may come out of a Home Assistant template, so every lookup is confined to that folder.
+"""
+
+from __future__ import annotations
+
+import io
+import logging
+import re
+import shutil
+import threading
+from pathlib import Path
+
+from PIL import Image
+
+_LOGGER = logging.getLogger(__name__)
+
+IMAGE_EXTENSIONS = {".png", ".gif", ".jpg", ".jpeg", ".bmp", ".webp"}
+MAX_IMAGE_SIDE = 512
+MAX_UPLOAD_BYTES = 1_000_000
+MAX_LISTED = 2000
+_SEGMENT_RE = re.compile(r"^[A-Za-z0-9()][A-Za-z0-9 ()._-]*$")
+
+# Colour roles used by the bundled weather icons. Each part of an icon has its own flat colour, so
+# "recolour" can change the sun without touching the cloud.
+WEATHER_ROLES = {
+    "sun": "#ffc800",
+    "cloud": "#b4bec8",
+    "rain": "#2878ff",
+    "snow": "#ffffff",
+    "bolt": "#ff7800",
+    "moon": "#dcdc96",
+    "wind": "#50c8c8",
+    "alert": "#ff3c3c",
+}
+
+
+def hex_to_rgb(value: str) -> tuple[int, int, int]:
+    value = value.lstrip("#")
+    return int(value[0:2], 16), int(value[2:4], 16), int(value[4:6], 16)
+
+
+def rgb_to_hex(r: int, g: int, b: int) -> str:
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
+def recolor(
+    im: Image.Image, mapping: dict[str, str], tolerance: int = 40, crisp: bool = True
+) -> Image.Image:
+    """Replace colours: every pixel within ``tolerance`` (RGB distance) of a source colour takes the
+    target colour of its *nearest* source colour. Anti-aliased edge pixels therefore snap to the part
+    they belong to. With ``crisp`` the alpha is also thresholded (LED panels have no half-lit pixels).
+    """
+    rules = [(hex_to_rgb(k), hex_to_rgb(v)) for k, v in mapping.items()]
+    limit = tolerance * tolerance
+    im = im.convert("RGBA")
+    data = im.tobytes()
+    lut: dict[bytes, bytes] = {}
+    for _count, (r, g, b, a) in im.getcolors(im.width * im.height) or []:
+        alpha = (255 if a >= 128 else 0) if crisp else a
+        if alpha == 0:
+            out = (0, 0, 0, 0)
+        else:
+            out = (r, g, b, alpha)
+            best = limit + 1
+            for (sr, sg, sb), (tr, tg, tb) in rules:
+                d = (r - sr) ** 2 + (g - sg) ** 2 + (b - sb) ** 2
+                if d <= limit and d < best:
+                    best = d
+                    out = (tr, tg, tb, alpha)
+        lut[bytes((r, g, b, a))] = bytes(out)
+    flat = b"".join(lut[data[i : i + 4]] for i in range(0, len(data), 4))
+    return Image.frombytes("RGBA", im.size, flat)
+
+
+def scale_nearest(im: Image.Image, factor: int) -> Image.Image:
+    if factor <= 1:
+        return im
+    return im.resize((im.width * factor, im.height * factor), Image.Resampling.NEAREST)
+
+
+class ImageStore:
+    """Images below ``root``, addressed by relative POSIX path (``weather/sunny.png``)."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self._cache: dict[tuple[str, int], Image.Image] = {}
+        self._lock = threading.Lock()
+
+    # ------------------------------------------------------------- lookup
+    def resolve(self, rel: object) -> Path | None:
+        """Map a relative path to a file inside the images folder, else None (never raises)."""
+        if not isinstance(rel, str):
+            return None
+        rel = rel.strip()
+        if not rel or len(rel) > 240 or rel.startswith(("/", "\\")) or "\\" in rel:
+            return None
+        parts = rel.split("/")
+        if any(not _SEGMENT_RE.match(p) or p in (".", "..") or ".." in p for p in parts):
+            return None
+        if Path(rel).suffix.lower() not in IMAGE_EXTENSIONS:
+            return None
+        try:
+            root = self.root.resolve()
+            path = (root / rel).resolve()  # resolves symlinks too
+        except OSError:
+            return None
+        if not path.is_relative_to(root) or not path.is_file():
+            return None
+        return path
+
+    def load(self, rel: object) -> Image.Image | None:
+        """RGBA image (first frame for animations), or None if missing / unreadable / too large."""
+        path = self.resolve(rel)
+        if path is None:
+            return None
+        try:
+            key = (str(path), path.stat().st_mtime_ns)
+        except OSError:
+            return None
+        with self._lock:
+            cached = self._cache.get(key)
+        if cached is not None:
+            return cached.copy()
+        try:
+            with Image.open(path) as im:
+                if im.width > MAX_IMAGE_SIDE or im.height > MAX_IMAGE_SIDE:
+                    _LOGGER.warning("Image %s is larger than %d px, ignoring it", rel, MAX_IMAGE_SIDE)
+                    return None
+                rgba = im.convert("RGBA")
+        except Exception:  # noqa: BLE001 - unreadable / corrupt image
+            _LOGGER.warning("Cannot read image %s", rel)
+            return None
+        with self._lock:
+            if len(self._cache) > 256:
+                self._cache.clear()
+            self._cache[key] = rgba
+        return rgba.copy()
+
+    # ------------------------------------------------------------- listing
+    def list(self) -> list[dict]:
+        out: list[dict] = []
+        if not self.root.is_dir():
+            return out
+        for path in sorted(self.root.rglob("*")):
+            if len(out) >= MAX_LISTED:
+                break
+            if path.suffix.lower() not in IMAGE_EXTENSIONS or not path.is_file():
+                continue
+            rel = path.relative_to(self.root).as_posix()
+            if self.resolve(rel) is None:
+                continue
+            try:
+                with Image.open(path) as im:
+                    out.append({"id": rel, "w": im.width, "h": im.height})
+            except Exception:  # noqa: BLE001
+                continue
+        return out
+
+    def palette(self, rel: object, limit: int = 12) -> list[str]:
+        """Opaque colours of an image, most frequent first."""
+        im = self.load(rel)
+        if im is None:
+            return []
+        counts: dict[tuple[int, int, int], int] = {}
+        for count, (r, g, b, a) in im.getcolors(im.width * im.height) or []:
+            if a >= 128:
+                counts[(r, g, b)] = counts.get((r, g, b), 0) + count
+        ranked = sorted(counts.items(), key=lambda kv: -kv[1])[:limit]
+        return [rgb_to_hex(*c) for c, _ in ranked]
+
+    # ------------------------------------------------------------- writing
+    def save_upload(self, name: str, data: bytes) -> str:
+        """Validate and store an uploaded image. Returns its relative path. Raises ValueError."""
+        if len(data) > MAX_UPLOAD_BYTES:
+            raise ValueError("image too large (max 1 MB)")
+        name = name.strip().lstrip("/")
+        parts = name.split("/")
+        if (
+            not name
+            or len(name) > 200
+            or any(not _SEGMENT_RE.match(p) or ".." in p for p in parts)
+            or Path(name).suffix.lower() not in IMAGE_EXTENSIONS
+        ):
+            raise ValueError("invalid file name (letters, digits, space . _ - ( ) and / only)")
+        try:
+            with Image.open(io.BytesIO(data)) as im:
+                if im.width > MAX_IMAGE_SIDE or im.height > MAX_IMAGE_SIDE:
+                    raise ValueError(f"image larger than {MAX_IMAGE_SIDE}x{MAX_IMAGE_SIDE}")
+                im.load()
+        except ValueError:
+            raise
+        except Exception as err:  # noqa: BLE001
+            raise ValueError("not a readable image") from err
+        root = self.root.resolve()
+        target = (root / name).resolve()
+        if not target.is_relative_to(root):
+            raise ValueError("invalid file name")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        return target.relative_to(root).as_posix()
+
+    def install_folder(self, source: Path, subdir: str) -> int:
+        """Copy bundled PNGs into ``root/subdir`` without overwriting files you may have edited."""
+        dest = self.root / subdir
+        dest.mkdir(parents=True, exist_ok=True)
+        added = 0
+        for src in sorted(source.glob("*.png")):
+            target = dest / src.name
+            if not target.exists():
+                shutil.copyfile(src, target)
+                added += 1
+        return added

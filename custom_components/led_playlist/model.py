@@ -4,6 +4,8 @@ playlist = {"version": 1, "frames": [frame, ...]}
 frame    = {id, name, duration_ms, background: "#rrggbb", layers: [layer, ...]}   # layers bottom -> top
 layer    = {id, type: "pixels"|"text", name, visible, ...}
   pixels: png  -> "data:image/png;base64,..." (RGBA, same size as the display, alpha 0/255)
+  image:  path (HA template, relative to the images folder), fallback (path used when the file is missing /
+          the template fails), x, y, scale (integer), recolor {"#src": "#target"}, tolerance (0..255)
   text:   text (HA template, evaluated at publish), fallback (shown on template error / unavailable / unknown), font (registry id, "" = built-in), size (px), color, x, y, w, h (0 = auto),
           align left|center|right, valign top|middle|bottom, antialias, wrap, line_spacing
 """
@@ -112,6 +114,22 @@ def new_text_layer(width: int, text: str = "Hello") -> dict:
     }
 
 
+def new_image_layer(path: str = "") -> dict:
+    return {
+        "id": new_id(),
+        "type": "image",
+        "name": "Image",
+        "visible": True,
+        "path": path,
+        "fallback": "",
+        "x": 0,
+        "y": 0,
+        "scale": 1,
+        "tolerance": 40,
+        "recolor": {},
+    }
+
+
 def new_frame(width: int, height: int, name: str = "Frame") -> dict:
     return {
         "id": new_id(),
@@ -157,6 +175,25 @@ def normalize_layer(raw: Any, width: int, height: int) -> dict | None:
             wrap=bool(raw.get("wrap", True)),
             line_spacing=_int(raw.get("line_spacing"), 0, -20, 100),
             fallback=_str(raw.get("fallback"), DEFAULT_FALLBACK, 200),
+        )
+        return base
+    if kind == "image":
+        recolor = {}
+        raw_map = raw.get("recolor")
+        for k, v in (raw_map.items() if isinstance(raw_map, dict) else []):
+            if len(recolor) >= 32:
+                break
+            if isinstance(k, str) and isinstance(v, str) and _COLOR_RE.match(k) and _COLOR_RE.match(v):
+                if k.lower() != v.lower():
+                    recolor[k.lower()] = v.lower()
+        base.update(
+            path=_str(raw.get("path"), "", 300),
+            fallback=_str(raw.get("fallback"), "", 300),
+            x=_int(raw.get("x"), 0, -2048, 2048),
+            y=_int(raw.get("y"), 0, -2048, 2048),
+            scale=_int(raw.get("scale"), 1, 1, 16),
+            tolerance=_int(raw.get("tolerance"), 40, 0, 255),
+            recolor=recolor,
         )
         return base
     return None

@@ -21,3 +21,4 @@ DEFAULT_QOS = 1
 DEFAULT_FRAME_DELAY = 30  # ms between frame messages, lets the ESP copy each frame into PSRAM
 
 FONTS_SUBDIR = "led_playlist/fonts"
+IMAGES_SUBDIR = "led_playlist/images"

@@ -18,7 +18,7 @@ pkg = types.ModuleType("lp")
 pkg.__path__ = [str(PKG_DIR)]
 sys.modules["lp"] = pkg
 
-from lp import encoding, fonts, model, renderer  # noqa: E402
+from lp import encoding, fonts, images as imglib, model, renderer  # noqa: E402
 
 W, H = 128, 64
 DATA = ROOT / "dev" / "data"
@@ -27,6 +27,9 @@ FONTS_DIR = DATA / "fonts"
 FONTS_DIR.mkdir(exist_ok=True)
 STORE = DATA / "playlist.json"
 registry = fonts.FontRegistry([("fonts", FONTS_DIR)])
+IMAGES_DIR = DATA / "images"
+IMAGES_DIR.mkdir(exist_ok=True)
+images = imglib.ImageStore(IMAGES_DIR)
 
 STATES = {
     "sensor.outdoor_temp": ("21.37", {"unit_of_measurement": "°C"}),
@@ -51,18 +54,19 @@ status = {"version": None, "published_at": None, "frames": 0, "bytes": 0, "encod
 def resolve(frame):
     texts, errors = {}, {}
     for layer in frame["layers"]:
-        if layer["type"] != "text" or not layer["visible"]:
+        if layer["type"] not in ("text", "image") or not layer["visible"]:
             continue
         fb = layer["fallback"]
-        if not model.has_template(layer["text"]):
-            texts[layer["id"]] = layer["text"]
+        src = layer["text"] if layer["type"] == "text" else layer["path"]
+        if not model.has_template(src):
+            texts[layer["id"]] = src
             continue
         try:
-            out = env.from_string(layer["text"]).render()
+            out = env.from_string(src).render()
         except Exception as err:  # noqa: BLE001
             texts[layer["id"]], errors[layer["id"]] = fb, f"template failed ({err}), used {fb!r}"
             continue
-        if model.is_bad_value(out):
+        if layer["type"] == "text" and model.is_bad_value(out):
             texts[layer["id"]], errors[layer["id"]] = fb, f"template gave {out!r}, used {fb!r}"
         else:
             texts[layer["id"]] = out
@@ -72,9 +76,10 @@ def resolve(frame):
 def render_frame(frame):
     frame = model.normalize_frame(frame, W, H)
     texts, errors = resolve(frame)
-    res = renderer.render_for_preview(frame, texts, registry, (W, H))
-    resolved = {k: v for k, v in texts.items() if model.has_template(next(l["text"] for l in frame["layers"] if l["id"] == k))}
-    return {**res, "errors": errors, "resolved": resolved}
+    res = renderer.render_for_preview(frame, texts, registry, (W, H), images)
+    resolved = {k: v for k, v in texts.items() if model.has_template(next(l.get("text") or l.get("path") or "" for l in frame["layers"] if l["id"] == k))}
+    resolved.update(res["used"])
+    return {"png": res["png"], "boxes": res["boxes"], "errors": {**errors, **res["image_warnings"]}, "resolved": resolved}
 
 
 def publish(force=False):
@@ -82,7 +87,7 @@ def publish(force=False):
     raws, enc = [], []
     for f in playlist["frames"]:
         texts, _ = resolve(f)
-        img, _b = renderer.render_frame(f, texts, registry, (W, H))
+        img, _b = renderer.render_frame(f, texts, registry, (W, H), images)
         raw, e, payload = renderer.encode_frame_for_device(img)
         raws.append((raw, f["duration_ms"]))
         enc.append((e, payload, f["duration_ms"]))
@@ -109,7 +114,8 @@ async def handle_ws(request):
             res = [{"entry_id": "dev", "title": "Dev display", "width": W, "height": H}]
         elif t == "get":
             res = {"title": "Dev display", "width": W, "height": H, "playlist": playlist, "status": status,
-                   "fonts": registry.list(), "fonts_dir": str(FONTS_DIR)}
+                   "fonts": registry.list(), "fonts_dir": str(FONTS_DIR),
+                   "images": images.list(), "images_dir": str(IMAGES_DIR), "weather_roles": imglib.WEATHER_ROLES}
         elif t == "save":
             playlist = model.normalize_playlist(msg["playlist"], W, H)
             STORE.write_text(json.dumps(playlist))
@@ -127,6 +133,17 @@ async def handle_ws(request):
             res = publish(msg.get("force", False))
         elif t == "fonts":
             res = {"fonts": registry.scan() if msg.get("rescan") else registry.list(), "fonts_dir": str(FONTS_DIR)}
+        elif t == "images":
+            res = {"images": images.list(), "images_dir": str(IMAGES_DIR)}
+        elif t == "image_palette":
+            res = {"palette": images.palette(msg["path"])}
+        elif t == "image_upload":
+            import base64
+            images.save_upload(msg["name"], base64.b64decode(msg["data"]))
+            res = {"images": images.list()}
+        elif t == "install_weather_icons":
+            n = images.install_folder(PKG_DIR / "icons" / "weather", "weather")
+            res = {"installed": n, "images": images.list()}
         elif t == "font_google":
             import aiohttp
             async with aiohttp.ClientSession() as s:

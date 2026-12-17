@@ -39,8 +39,10 @@ from .const import (
     DEFAULT_FRAME_TOPIC,
     DEFAULT_QOS,
     FONTS_SUBDIR,
+    IMAGES_SUBDIR,
 )
 from .fonts import FontRegistry, download_google_font
+from .images import WEATHER_ROLES, ImageStore
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -141,6 +143,7 @@ class LedDisplay:
         self.published: Published | None = None
         self.device_version: int | None = None
         self.fonts: FontRegistry | None = None
+        self.images: ImageStore | None = None
         self._lock = asyncio.Lock()
         self._unsub: list[CALLBACK_TYPE] = []
         self._last_resend = 0.0
@@ -167,6 +170,10 @@ class LedDisplay:
     def fonts_dir(self) -> Path:
         return Path(self.hass.config.path(FONTS_SUBDIR))
 
+    @property
+    def images_dir(self) -> Path:
+        return Path(self.hass.config.path(IMAGES_SUBDIR))
+
     def _font_roots(self) -> list[tuple[str, Path]]:
         roots = [("fonts", self.fonts_dir)]
         extra = (self.conf.get(CONF_EXTRA_FONT_DIR) or "").strip()
@@ -181,11 +188,12 @@ class LedDisplay:
 
     # ------------------------------------------------------------ lifecycle
     async def async_start(self) -> None:
-        def _init_fonts() -> FontRegistry:
+        def _init_dirs() -> tuple[FontRegistry, ImageStore]:
             self.fonts_dir.mkdir(parents=True, exist_ok=True)
-            return FontRegistry(self._font_roots())
+            self.images_dir.mkdir(parents=True, exist_ok=True)
+            return FontRegistry(self._font_roots()), ImageStore(self.images_dir)
 
-        self.fonts = await self.hass.async_add_executor_job(_init_fonts)
+        self.fonts, self.images = await self.hass.async_add_executor_job(_init_dirs)
         self.playlist = model.normalize_playlist(await self.store.async_load(), self.width, self.height)
 
         pub = Published.from_store(await self.published_store.async_load())
@@ -209,7 +217,9 @@ class LedDisplay:
         return self.playlist
 
     # ------------------------------------------------------------- templates
-    def render_text(self, text: str, fallback: str = model.DEFAULT_FALLBACK) -> tuple[str, str | None]:
+    def render_text(
+        self, text: str, fallback: str = model.DEFAULT_FALLBACK, check_bad: bool = True
+    ) -> tuple[str, str | None]:
         """Evaluate a text template. Returns (text to draw, warning or None).
 
         A failing template, or a result containing "unavailable" / "unknown", is replaced by the
@@ -222,7 +232,7 @@ class LedDisplay:
         except TemplateError as err:
             return fallback, f"template failed ({err}), used {fallback!r}"
         out = "" if out is None else str(out)
-        if model.is_bad_value(out):
+        if check_bad and model.is_bad_value(out):
             return fallback, f"template gave {out!r}, used {fallback!r}"
         return out, None
 
@@ -231,9 +241,16 @@ class LedDisplay:
         texts: dict[str, str] = {}
         errors: dict[str, str] = {}
         for layer in frame["layers"]:
-            if layer["type"] != "text" or not layer["visible"]:
+            if not layer["visible"]:
                 continue
-            out, err = self.render_text(layer["text"], layer["fallback"])
+            if layer["type"] == "text":
+                out, err = self.render_text(layer["text"], layer["fallback"])
+            elif layer["type"] == "image":
+                # a path may legitimately contain "unknown" (unknown.png): a missing file is handled by
+                # the renderer, only a failing template needs the fallback here
+                out, err = self.render_text(layer["path"], layer["fallback"], check_bad=False)
+            else:
+                continue
             texts[layer["id"]] = out
             if err:
                 errors[layer["id"]] = err
@@ -245,10 +262,16 @@ class LedDisplay:
         frame = model.normalize_frame(frame, self.width, self.height)
         texts, errors = self.resolve_texts(frame)
         result = await self.hass.async_add_executor_job(
-            renderer.render_for_preview, frame, texts, self.fonts, self.size
+            renderer.render_for_preview, frame, texts, self.fonts, self.size, self.images
         )
         resolved = {k: texts[k] for k in texts if model.has_template(_layer_text(frame, k))}
-        return {**result, "errors": errors, "resolved": resolved}
+        resolved.update(result["used"])  # image layers: the file finally drawn (after the fallback)
+        return {
+            "png": result["png"],
+            "boxes": result["boxes"],
+            "errors": {**errors, **result["image_warnings"]},
+            "resolved": resolved,
+        }
 
     async def async_render_playlist(self) -> list[dict[str, Any]]:
         """The saved playlist with templates as of now (draft; may differ from what is on the display)."""
@@ -277,17 +300,24 @@ class LedDisplay:
 
     def _build(
         self, frames: list[dict], texts: list[dict[str, str]], salt: int
-    ) -> tuple[int, list[tuple[int, bytes, int]]]:
-        """Executor: render + encode. Returns (version, [(encoding, payload, duration)])."""
+    ) -> tuple[int, list[tuple[int, bytes, int]], list[str]]:
+        """Executor: render + encode. Returns (version, [(encoding, payload, duration)], image warnings)."""
         raws: list[tuple[bytes, int]] = []
         encoded: list[tuple[int, bytes, int]] = []
-        for frame, frame_texts in zip(frames, texts, strict=True):
-            img, _ = renderer.render_frame(frame, frame_texts, self.fonts, self.size)
+        problems: list[str] = []
+        for n, (frame, frame_texts) in enumerate(zip(frames, texts, strict=True), 1):
+            image_warnings: dict[str, str] = {}
+            img, _ = renderer.render_frame(
+                frame, frame_texts, self.fonts, self.size, self.images, image_warnings
+            )
+            for layer_id, msg in image_warnings.items():
+                name = next(l["name"] for l in frame["layers"] if l["id"] == layer_id)
+                problems.append(f"Frame {n} ({frame['name']}), layer {name!r}: {msg}")
             raw, enc, payload = renderer.encode_frame_for_device(img)
             raws.append((raw, frame["duration_ms"]))
             encoded.append((enc, payload, frame["duration_ms"]))
         version = encoding.compute_version(raws, self.width, self.height, salt)
-        return version, encoded
+        return version, encoded, problems
 
     # -------------------------------------------------------------- publish
     async def _send(self, pub: Published) -> None:
@@ -338,7 +368,12 @@ class LedDisplay:
                 _LOGGER.warning("%s", w)
 
             salt = random.getrandbits(32) if force else 0
-            version, encoded = await self.hass.async_add_executor_job(self._build, frames, texts, salt)
+            version, encoded, image_problems = await self.hass.async_add_executor_job(
+                self._build, frames, texts, salt
+            )
+            for w in image_problems:
+                _LOGGER.warning("%s", w)
+            warnings.extend(image_problems)
 
             if self.published and version == self.published.version and not force:
                 info = self._info(self.published, skipped=True, reason=reason)
@@ -426,6 +461,30 @@ class LedDisplay:
             "status_topic": self.conf.get(CONF_STATUS_TOPIC) or None,
         }
 
+    # ---------------------------------------------------------------- images
+    async def async_list_images(self, rescan: bool = False) -> list[dict]:
+        return await self.hass.async_add_executor_job(self.images.list)
+
+    async def async_image_palette(self, path: str) -> list[str]:
+        return await self.hass.async_add_executor_job(self.images.palette, path)
+
+    async def async_upload_image(self, name: str, data_b64: str) -> list[dict]:
+        try:
+            data = base64.b64decode(data_b64, validate=True)
+        except ValueError as err:
+            raise ValueError("invalid upload") from err
+        await self.hass.async_add_executor_job(self.images.save_upload, name, data)
+        return await self.async_list_images()
+
+    async def async_install_weather_icons(self) -> tuple[int, list[dict]]:
+        source = Path(__file__).parent / "icons" / "weather"
+        added = await self.hass.async_add_executor_job(self.images.install_folder, source, "weather")
+        return added, await self.async_list_images()
+
+    @staticmethod
+    def weather_roles() -> dict[str, str]:
+        return dict(WEATHER_ROLES)
+
     # ----------------------------------------------------------------- fonts
     async def async_list_fonts(self, rescan: bool = False) -> list[dict]:
         if rescan:
@@ -442,4 +501,7 @@ class LedDisplay:
 
 
 def _layer_text(frame: dict, layer_id: str) -> str:
-    return next((layer.get("text", "") for layer in frame["layers"] if layer["id"] == layer_id), "")
+    return next(
+        (layer.get("text") or layer.get("path") or "" for layer in frame["layers"] if layer["id"] == layer_id),
+        "",
+    )
