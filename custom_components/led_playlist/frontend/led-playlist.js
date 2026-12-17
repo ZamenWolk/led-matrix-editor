@@ -91,6 +91,12 @@ class LedPlaylistPanel extends HTMLElement {
     this.zoom = "fit";
     this.fonts = [];
     this.fontsDir = "";
+    this.images = [];
+    this.imagesDir = "";
+    this.roles = {};
+    this._palette = [];
+    this._palPath = null;
+    this._showRoles = false;
     this.thumbs = {};
     this.boxes = {};
     this.errors = {};
@@ -157,6 +163,9 @@ class LedPlaylistPanel extends HTMLElement {
     this.playlist = res.playlist;
     this.fonts = res.fonts;
     this.fontsDir = res.fonts_dir;
+    this.images = res.images || [];
+    this.imagesDir = res.images_dir || "";
+    this.roles = res.weather_roles || {};
     this.frameIdx = 0;
     this.layerId = null;
     this.pix.clear();
@@ -215,6 +224,7 @@ class LedPlaylistPanel extends HTMLElement {
       .hint { font-size:12px; color:var(--secondary-text-color); }
       #tplout { font-family:monospace; font-size:12px; padding:5px 7px; border-radius:6px; background:var(--secondary-background-color); white-space:pre-wrap; word-break:break-word; }
       #tplout.err { color:var(--error-color,#c00); }
+      .rc { display:flex; align-items:center; gap:6px; font-size:13px; } .rc .nm2 { flex:1; } .rc input[type=color] { width:34px; height:26px; }
       .chips { display:flex; flex-wrap:wrap; gap:4px; } .chips button { font-size:11px; padding:2px 6px; font-family:monospace; }
       dialog { border:1px solid var(--divider-color); border-radius:12px; background:var(--card-background-color); color:var(--primary-text-color); width:min(560px,92vw); }
       dialog::backdrop { background:rgba(0,0,0,.45); }
@@ -268,11 +278,12 @@ class LedPlaylistPanel extends HTMLElement {
         <aside id="props">
           <div class="sec" id="frameProps"></div>
           <div class="sec"><h4>Layers (top first)</h4><div id="layerList" style="display:flex;flex-direction:column;gap:4px"></div>
-            <div class="row"><button id="addPixels">+ Pixels</button><button id="addText">+ Text</button><button id="fontsBtn">Fonts…</button></div></div>
+            <div class="row"><button id="addPixels">+ Pixels</button><button id="addText">+ Text</button><button id="addImage">+ Image</button><button id="fontsBtn">Fonts…</button><button id="imagesBtn">Images…</button></div></div>
           <div class="sec" id="layerProps"></div>
         </aside>
       </main>
       <dialog id="fontDlg"></dialog>
+      <dialog id="imgDlg"></dialog>
       <datalist id="ents"></datalist>
     </div>`;
     this._menu = this.shadowRoot.querySelector("ha-menu-button");
@@ -294,6 +305,8 @@ class LedPlaylistPanel extends HTMLElement {
     $("frameDown").onclick = () => this._moveFrame(this.frameIdx, this.frameIdx + 1);
     $("addPixels").onclick = () => this._addLayer("pixels");
     $("addText").onclick = () => this._addLayer("text");
+    $("addImage").onclick = () => this._addLayer("image");
+    $("imagesBtn").onclick = () => this._openImages();
     $("fontsBtn").onclick = () => this._openFonts();
     $("tools").addEventListener("click", (e) => { const t = e.target.closest("[data-tool]"); if (t) this._setTool(t.dataset.tool); });
     $("fillAll").onchange = (e) => (this.fillAll = e.target.checked);
@@ -527,13 +540,14 @@ class LedPlaylistPanel extends HTMLElement {
     const rows = [...f.layers].reverse().map((l) => `
       <div class="layer ${l.id === this.layerId ? "sel" : ""} ${l.visible ? "" : "hidden"}" data-id="${l.id}">
         <button data-act="vis" title="Show / hide">${l.visible ? "&#128065;" : "&ndash;"}</button>
-        <span class="nm">${l.type === "text" ? "T " : "&#9638; "}${esc(l.name)}</span>
+        <span class="nm">${{ text: "T ", image: "&#9654; ", pixels: "&#9638; " }[l.type] || ""}${esc(l.name)}</span>
         <button data-act="up" title="Move up">&uarr;</button><button data-act="down" title="Move down">&darr;</button>
         <button data-act="dup" title="Duplicate">&#10064;</button><button data-act="del" title="Delete">&times;</button>
       </div>`);
     this.$("layerList").innerHTML = rows.join("") || `<div class="hint">No layers: add one below.</div>`;
   }
   _renderLayerProps() {
+    this._palPath = null;
     const l = this.layer;
     const box = this.$("layerProps");
     if (!l) { box.innerHTML = `<div class="hint">Select a layer.</div>`; return; }
@@ -544,6 +558,7 @@ class LedPlaylistPanel extends HTMLElement {
         <div class="hint">Paint with Pencil / Eraser / Fill. Transparent pixels show what is underneath.</div>`;
       return;
     }
+    if (l.type === "image") { this._renderImageProps(l); return; }
     const fonts = this._fontOptions(l.font);
     const num = (k, label, min, max) => `<label>${label}<input type="number" data-scope="layer" data-k="${k}" min="${min}" max="${max}" value="${l[k]}"></label>`;
     const opt = (k, v, t) => `<option value="${v}" ${l[k] === v ? "selected" : ""}>${t}</option>`;
@@ -598,16 +613,86 @@ class LedPlaylistPanel extends HTMLElement {
   _updateLayerFeedback() {
     const l = this.layer;
     const out = this.$("tplout");
-    if (!out || !l || l.type !== "text") return;
+    if (!out || !l) return;
     const warn = this.errors[l.id];
     const shown = this.resolved[l.id];
-    out.className = warn ? "err" : "hint";
-    out.textContent = (warn ? "Warning: " + warn + "\n" : "") + (shown !== undefined ? "Renders now as: " + shown + "  (frozen on the display when you publish)" : "");
+    if (l.type === "text") {
+      out.className = warn ? "err" : "hint";
+      out.textContent = (warn ? "Warning: " + warn + "\n" : "") + (shown !== undefined ? "Renders now as: " + shown + "  (frozen on the display when you publish)" : "");
+    } else if (l.type === "image") {
+      out.className = warn ? "err" : "hint";
+      out.textContent = (warn ? "Warning: " + warn + "\n" : "") + (shown !== undefined && !(warn && warn.includes("left out")) ? "Using file: " + shown + "  (path is evaluated when you publish)" : "");
+      this._refreshPalette();
+    }
+  }
+  async _refreshPalette() {
+    const l = this.layer;
+    if (!l || l.type !== "image") return;
+    const path = this.resolved[l.id] ?? l.path;
+    if (!path || path === this._palPath) return;
+    this._palPath = path;
+    try { this._palette = (await this._ws("image_palette", { entry_id: this.entryId, path })).palette; } catch (_) { this._palette = []; }
+    this._renderRecolor();
+  }
+  _renderImageProps(l) {
+    const num = (k, label, min, max) => `<label>${label}<input type="number" data-scope="layer" data-k="${k}" min="${min}" max="${max}" value="${l[k]}"></label>`;
+    const options = (cur) => `<option value="">Choose a file…</option>` + this.images.map((i) => `<option value="${esc(i.id)}">${esc(i.id)} (${i.w}x${i.h})</option>`).join("");
+    this.$("layerProps").innerHTML = `<h4>Image layer</h4>
+      <label class="hint">Name<input type="text" data-scope="layer" data-k="name" value="${esc(l.name)}" style="width:100%"></label>
+      <label class="hint">File (relative to the images folder; template allowed)<input type="text" data-scope="layer" data-k="path" value="${esc(l.path)}" style="width:100%" placeholder="weather/{{ states('weather.home') }}.png"></label>
+      <select data-pick="path">${options()}</select>
+      <label class="hint" title="Used when the template fails or the file does not exist">Fallback file<input type="text" data-scope="layer" data-k="fallback" value="${esc(l.fallback)}" style="width:100%" placeholder="weather/unknown.png"></label>
+      <select data-pick="fallback">${options()}</select>
+      <div id="tplout" class="hint"></div>
+      <div class="row">${num("x", "X", -2048, 2048)}${num("y", "Y", -2048, 2048)}${num("scale", "Scale (x)", 1, 16)}${num("tolerance", "Tolerance", 0, 255)}</div>
+      <h4>Colours</h4>
+      <div class="hint">Each colour of the image can be replaced. Pixels within the tolerance of a colour follow it.</div>
+      <div id="recolor" style="display:flex;flex-direction:column;gap:5px"></div>
+      <div class="row"><button data-act="toggleRoles">${this._showRoles ? "Hide" : "Show"} weather roles</button>
+        <input type="color" id="addSrcColor" value="#ff0000" title="Source colour"><button data-act="addSrc">Add source colour</button></div>`;
+    this._renderRecolor();
+    this._updateLayerFeedback();
+  }
+  _renderRecolor() {
+    const box = this.$("recolor");
+    const l = this.layer;
+    if (!box || !l || l.type !== "image") return;
+    const roleName = (hex) => Object.entries(this.roles).find(([, h]) => h === hex)?.[0];
+    const keys = new Set([...(this._palette || []), ...Object.keys(l.recolor || {})]);
+    if (this._showRoles) Object.values(this.roles).forEach((h) => keys.add(h));
+    box.innerHTML = [...keys].map((src) => {
+      const tgt = (l.recolor || {})[src] || src;
+      const role = roleName(src);
+      return `<div class="rc"><span class="sw" style="display:inline-block;background:${src}" title="${src}"></span>
+        <span class="nm2">${role ? esc(role) + " " : ""}<span class="hint">${src}</span></span>
+        <span>&rarr;</span><input type="color" data-src="${src}" value="${tgt}">
+        <button data-act="resetSrc" data-src="${src}" title="Back to the original colour">&#8634;</button></div>`;
+    }).join("") || `<div class="hint">No colours found (is the file path valid?).</div>`;
   }
   _bindProps() {
     const props = this.$("props");
     props.addEventListener("input", (e) => {
       const t = e.target;
+      if (t.dataset?.src) {
+        const l = this.layer;
+        if (!l || l.type !== "image") return;
+        this._mutate(`recolor:${l.id}:${t.dataset.src}`, () => {
+          l.recolor = l.recolor || {};
+          if (t.value.toLowerCase() === t.dataset.src) delete l.recolor[t.dataset.src];
+          else l.recolor[t.dataset.src] = t.value.toLowerCase();
+        });
+        return;
+      }
+      if (t.dataset?.pick) {
+        const l = this.layer;
+        if (!l || !t.value) return;
+        const k = t.dataset.pick;
+        this._mutate(`pick:${l.id}:${k}`, () => { l[k] = t.value; }, { immediate: true });
+        const inp = this.shadowRoot.querySelector(`#layerProps [data-k="${k}"]`);
+        if (inp) inp.value = t.value;
+        t.value = "";
+        return;
+      }
       const scope = t.dataset?.scope;
       if (!scope) return;
       const obj = scope === "frame" ? this.frame : this.layer;
@@ -618,7 +703,7 @@ class LedPlaylistPanel extends HTMLElement {
       if (k === "duration_s") { k = "duration_ms"; v = Math.max(50, Math.round(v * 1000)); }
       this._mutate(`${scope}:${obj.id}:${k}`, () => { obj[k] = v; });
       if (k === "name" || k === "duration_ms") { this._renderFrames(); this._renderLayers(); }
-      if (k === "background" || k === "font") this._requestRender(true);
+      if (k === "background" || k === "font" || k === "path" || k === "fallback") this._requestRender(true);
     });
     props.addEventListener("click", (e) => {
       const b = e.target.closest("button");
@@ -629,6 +714,9 @@ class LedPlaylistPanel extends HTMLElement {
       switch (b.dataset.act) {
         case "allDur": this._mutate("alldur", () => this.playlist.frames.forEach((f) => (f.duration_ms = this.frame.duration_ms))); this._renderFrames(); break;
         case "clearLayer": this._clearLayer(); break;
+        case "toggleRoles": this._showRoles = !this._showRoles; this._renderLayerProps(); break;
+        case "resetSrc": { const l = this.layer; if (l?.recolor && b.dataset.src in l.recolor) { this._mutate(`recolor:${l.id}:${b.dataset.src}`, () => { delete l.recolor[b.dataset.src]; }); this._renderRecolor(); } break; }
+        case "addSrc": { const l = this.layer; const v = this.$("addSrcColor").value.toLowerCase(); if (l?.type === "image") { this._palette = [...new Set([...(this._palette || []), v])]; this._renderRecolor(); } break; }
         case "insEnt": { const v = this.$("entPick").value.trim(); if (v) this._insertText(`{{ states('${v}') }}`); break; }
       }
     });
@@ -650,7 +738,9 @@ class LedPlaylistPanel extends HTMLElement {
   /* --------------------------------------------------------------- layers */
   _addLayer(type, silent = false) {
     if (!silent) this._pushUndo();
-    const l = type === "pixels"
+    const l = type === "image"
+      ? { id: uid(), type, name: "Image", visible: true, path: "weather/sunny.png", fallback: "", x: 0, y: 0, scale: 1, tolerance: 40, recolor: {} }
+      : type === "pixels"
       ? (() => { const c = document.createElement("canvas"); c.width = this.w; c.height = this.h; return { id: uid(), type, name: "Pixels", visible: true, png: c.toDataURL("image/png") }; })()
       : { id: uid(), type, name: "Text", visible: true, text: "Hello", font: "", size: 12, color: "#ffffff", x: 0, y: 0, w: this.w, h: 0, align: "left", valign: "top", antialias: false, wrap: true, line_spacing: 0, fallback: "--" };
     this.frame.layers.push(l);
@@ -790,7 +880,7 @@ class LedPlaylistPanel extends HTMLElement {
     const layers = [...this.frame.layers].reverse();
     for (const l of layers) {
       const b = this.boxes[l.id];
-      if (l.type === "text" && l.visible && b && x >= b[0] && x < b[0] + b[2] && y >= b[1] && y < b[1] + Math.max(b[3], 1)) return l;
+      if ((l.type === "text" || l.type === "image") && l.visible && b && x >= b[0] && x < b[0] + b[2] && y >= b[1] && y < b[1] + Math.max(b[3], 1)) return l;
     }
     return null;
   }
@@ -871,7 +961,7 @@ class LedPlaylistPanel extends HTMLElement {
     if (tools[e.key.toLowerCase()]) return this._setTool(tools[e.key.toLowerCase()]);
     const l = this.layer;
     const d = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
-    if (d && l && l.type === "text") {
+    if (d && l && (l.type === "text" || l.type === "image")) {
       e.preventDefault();
       const s = e.shiftKey ? 8 : 1;
       this._mutate(`nudge:${l.id}`, () => { l.x += d[0] * s; l.y += d[1] * s; });
@@ -902,6 +992,45 @@ class LedPlaylistPanel extends HTMLElement {
       this._status(w.length ? `${base} | ${w.length} warning(s): ${w.join(" ; ")}` : base, w.length ? "err" : "ok");
     } catch (e) { this._status("Publish failed: " + errText(e), "err"); }
     this.$("publish").disabled = false;
+  }
+
+  /* ---------------------------------------------------------------- images */
+  _openImages() {
+    const dlg = this.$("imgDlg");
+    const render = (msg = "", err = false) => {
+      dlg.innerHTML = `
+        <h3 style="margin-top:0">Images</h3>
+        <div class="sec"><h4>Upload</h4>
+          <div class="row"><input type="file" id="imgFile" accept="image/png,image/gif,image/jpeg,image/bmp,image/webp">
+          <label style="flex:2">Save as<input type="text" id="imgName" placeholder="icons/logo.png"></label><button class="primary" id="imgUp">Upload</button></div>
+          <div class="hint">Small images (up to 512x512, 1 MB). PNG with flat colours and no anti-aliasing recolours best.</div></div>
+        <div class="sec"><h4>Starter weather icons</h4>
+          <div class="hint">16x16 icons named after Home Assistant weather states, drawn in role colours (sun, cloud, rain, snow, bolt, moon, wind, alert) so each part can be recoloured. Existing files are not overwritten.</div>
+          <div class="row"><button id="imgWeather">Install into weather/</button></div>
+          <div class="hint">Use it as: <code>weather/{{ states('weather.home') }}.png</code> with fallback <code>weather/unknown.png</code></div></div>
+        <div class="sec"><h4>Your own files</h4><div class="hint">Or copy files into <code>${esc(this.imagesDir)}</code> (sub-folders allowed), then rescan.</div>
+          <div class="row"><button id="imgRescan">Rescan</button></div></div>
+        <div class="sec"><h4>Available (${this.images.length})</h4>
+          <div style="max-height:180px;overflow:auto"><table><tr><th>File</th><th>Size</th></tr>${this.images.map((i) => `<tr><td>${esc(i.id)}</td><td>${i.w}x${i.h}</td></tr>`).join("") || `<tr><td colspan=2 class="hint">None yet.</td></tr>`}</table></div></div>
+        <div id="iMsg" class="hint" style="${err ? "color:var(--error-color,#c00)" : ""}">${esc(msg)}</div>
+        <div class="row" style="justify-content:flex-end"><button id="iClose">Close</button></div>`;
+      const refresh = (r, m) => { this.images = r.images; this._renderLayerProps(); render(m); };
+      dlg.querySelector("#iClose").onclick = () => dlg.close();
+      dlg.querySelector("#imgRescan").onclick = async () => { try { refresh(await this._ws("images", { entry_id: this.entryId }), "Rescanned"); } catch (e) { render(errText(e), true); } };
+      dlg.querySelector("#imgWeather").onclick = async () => { try { const r = await this._ws("install_weather_icons", { entry_id: this.entryId }); refresh(r, `Installed ${r.installed} new icon(s)`); } catch (e) { render(errText(e), true); } };
+      dlg.querySelector("#imgFile").onchange = (e) => { const f = e.target.files[0]; if (f && !dlg.querySelector("#imgName").value) dlg.querySelector("#imgName").value = f.name; };
+      dlg.querySelector("#imgUp").onclick = async () => {
+        const f = dlg.querySelector("#imgFile").files[0];
+        const name = dlg.querySelector("#imgName").value.trim();
+        if (!f || !name) return render("Choose a file and a name", true);
+        try {
+          const data = await new Promise((res, rej) => { const fr = new FileReader(); fr.onload = () => res(String(fr.result).split(",")[1]); fr.onerror = rej; fr.readAsDataURL(f); });
+          refresh(await this._ws("image_upload", { entry_id: this.entryId, name, data }), `Uploaded ${name}`);
+        } catch (e) { render(errText(e), true); }
+      };
+    };
+    render();
+    dlg.showModal();
   }
 
   /* ----------------------------------------------------------------- fonts */

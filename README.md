@@ -8,6 +8,8 @@ It is a custom integration (backend) with a sidebar editor panel and a Lovelace 
   - **Pixel layers**: pencil, eraser, flood fill, colour picker, brush size, undo/redo
   - **Text layers**: Home Assistant **templates** (`{{ states('sensor.x') }}`, `now()`, `{% if %}`...),
     font, size, colour, alignment, wrapping, crisp or anti-aliased
+  - **Image layers**: PNG/GIF/JPEG/BMP/WebP from `<config>/led_playlist/images/` (upload in the editor or copy files),
+    integer scale (nearest neighbour), **per-colour recolouring**, and a **templated path**
 - **Fonts**: download from **Google Fonts** in one click, or copy `.ttf` / `.otf` files into
   `<config>/led_playlist/fonts/` (sub-folders allowed; optional extra directory in the options)
 - The preview is rendered **by the server and quantised to RGB565**, so what you see is what the panel gets
@@ -82,6 +84,29 @@ show_publish: false        # admin-only Publish button
 
 `led_playlist.publish` (`entry_id` optional, `force` optional): evaluate the templates now, render and send.
 Skipped when the result is identical to what is already published; `force: true` sends anyway with a fresh version.
+
+## Image layers and weather icons
+
+An image layer draws a small image at X/Y. Scaling is nearest-neighbour (crisp pixels), and half-transparent
+pixels are snapped to opaque or empty because an LED panel has no half-lit pixels.
+
+**Recolouring.** The Colours section lists every colour found in the image. Change the colour next to a row and every
+pixel within *Tolerance* (RGB distance, default 40) of that source colour takes the new colour; edge pixels snap to the
+*nearest* source colour, so the parts of an icon stay separate. This works best on flat-colour pixel art.
+
+**Weather.** "Images..." > "Install into weather/" copies 16 starter icons (16x16) named after Home Assistant
+weather states: `sunny, clear-night, partlycloudy, cloudy, rainy, pouring, lightning, lightning-rainy, snowy,
+snowy-rainy, hail, fog, windy, windy-variant, exceptional, unknown`. They are drawn in *role colours* (sun, cloud, rain,
+snow, bolt, moon, wind, alert), so "Show weather roles" gives one colour picker per role. Then set the path to
+
+    weather/{{ states('weather.home') }}.png
+
+with fallback `weather/unknown.png`. The path is a template like text: it is evaluated and frozen when you publish.
+Unknown states use the fallback and produce a warning. You can replace any icon (existing files are never
+overwritten by the installer) or add your own with the same naming.
+
+Safety: paths are confined to the images folder (no `..`, absolute paths, or symlink escapes), uploads are limited to
+1 MB and 512x512, and an image that is missing or unreadable never blocks a publish.
 
 ## Editor tips
 

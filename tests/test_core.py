@@ -308,3 +308,167 @@ def test_text_layer_fallback_normalised():
     layer = model.normalize_layer({"type": "text", "text": "x", "fallback": "n/a"}, W, H)
     assert layer["fallback"] == "n/a"
     assert model.normalize_layer({"type": "text", "fallback": 5}, W, H)["fallback"] == "--"
+
+
+# ---------------------------------------------------------------- image layers
+from led_playlist_core import images as imglib  # noqa: E402
+from tests.conftest import PKG_DIR  # noqa: E402
+
+
+def _store(tmp_path):
+    root = tmp_path / "images"
+    root.mkdir()
+    return imglib.ImageStore(root)
+
+
+def _png_bytes(im):
+    buf = io.BytesIO()
+    im.save(buf, "PNG")
+    return buf.getvalue()
+
+
+def test_image_resolve_rejects_escapes(tmp_path):
+    st = _store(tmp_path)
+    (tmp_path / "secret.png").write_bytes(_png_bytes(Image.new("RGBA", (2, 2), (1, 2, 3, 255))))
+    (st.root / "ok.png").write_bytes(_png_bytes(Image.new("RGBA", (2, 2), (1, 2, 3, 255))))
+    (st.root / "evil.png").symlink_to(tmp_path / "secret.png")
+    (st.root / "notes.txt").write_text("x")
+    assert st.resolve("ok.png") is not None
+    for bad in ["../secret.png", "/etc/passwd", "a/../../secret.png", "..\\secret.png", "evil.png",
+                "notes.txt", "", "   ", None, 5, "ok.png/..", "nope.png", ".hidden.png", "a//b.png"]:
+        assert st.resolve(bad) is None, bad
+        assert st.load(bad) is None, bad
+
+
+def test_image_load_limits_and_corrupt(tmp_path):
+    st = _store(tmp_path)
+    (st.root / "big.png").write_bytes(_png_bytes(Image.new("RGBA", (600, 4))))
+    (st.root / "broken.png").write_bytes(b"not a png")
+    assert st.load("big.png") is None and st.load("broken.png") is None
+
+
+def test_recolor_nearest_tolerance_and_crisp_alpha():
+    im = Image.new("RGBA", (4, 1))
+    im.putpixel((0, 0), (255, 200, 0, 255))      # exact sun
+    im.putpixel((1, 0), (250, 190, 10, 255))     # near sun: snaps
+    im.putpixel((2, 0), (0, 0, 255, 255))        # unrelated: untouched
+    im.putpixel((3, 0), (255, 200, 0, 100))      # half transparent: dropped when crisp
+    out = imglib.recolor(im, {"#ffc800": "#00ff00"}, 40, True)
+    assert out.getpixel((0, 0)) == (0, 255, 0, 255)
+    assert out.getpixel((1, 0)) == (0, 255, 0, 255)
+    assert out.getpixel((2, 0)) == (0, 0, 255, 255)
+    assert out.getpixel((3, 0))[3] == 0
+    soft = imglib.recolor(im, {"#ffc800": "#00ff00"}, 40, False)
+    assert soft.getpixel((3, 0)) == (0, 255, 0, 100)
+    tight = imglib.recolor(im, {"#ffc800": "#00ff00"}, 2, True)
+    assert tight.getpixel((1, 0)) == (250, 190, 10, 255)
+
+
+def test_recolor_picks_nearest_source_for_each_part():
+    im = Image.new("RGBA", (2, 1))
+    im.putpixel((0, 0), (180, 190, 200, 255))
+    im.putpixel((1, 0), (40, 120, 255, 255))
+    out = imglib.recolor(im, {"#b4bec8": "#ff0000", "#2878ff": "#0000ff"}, 60)
+    assert out.getpixel((0, 0))[:3] == (255, 0, 0) and out.getpixel((1, 0))[:3] == (0, 0, 255)
+
+
+def test_scale_and_palette(tmp_path):
+    st = _store(tmp_path)
+    im = Image.new("RGBA", (2, 2), (10, 20, 30, 255))
+    im.putpixel((0, 0), (200, 0, 0, 255))
+    im.putpixel((1, 1), (0, 0, 0, 0))
+    (st.root / "a.png").write_bytes(_png_bytes(im))
+    assert imglib.scale_nearest(im, 3).size == (6, 6)
+    assert imglib.scale_nearest(im, 1) is im
+    assert st.palette("a.png") == ["#0a141e", "#c80000"] or set(st.palette("a.png")) == {"#0a141e", "#c80000"}
+    assert st.palette("missing.png") == []
+
+
+def test_save_upload_validation(tmp_path):
+    st = _store(tmp_path)
+    good = _png_bytes(Image.new("RGBA", (16, 16), (255, 0, 0, 255)))
+    assert st.save_upload("mine/sun.png", good) == "mine/sun.png"
+    assert st.load("mine/sun.png") is not None
+    for name, data in [("../x.png", good), ("a.txt", good), ("x.png", b"garbage"),
+                       ("x.png", good * 100000), ("", good), ("a/../b.png", good)]:
+        with pytest.raises(ValueError):
+            st.save_upload(name, data)
+    with pytest.raises(ValueError):
+        st.save_upload("huge.png", _png_bytes(Image.new("RGBA", (600, 2))))
+    assert not (tmp_path / "x.png").exists()
+
+
+def test_install_folder_never_overwrites(tmp_path):
+    st = _store(tmp_path)
+    assert st.install_folder(PKG_DIR / "icons" / "weather", "weather") == 16
+    custom = _png_bytes(Image.new("RGBA", (16, 16), (1, 1, 1, 255)))
+    (st.root / "weather" / "sunny.png").write_bytes(custom)
+    assert st.install_folder(PKG_DIR / "icons" / "weather", "weather") == 0
+    assert (st.root / "weather" / "sunny.png").read_bytes() == custom
+
+
+def test_bundled_weather_icons_use_role_colours_only():
+    roles = {tuple(imglib.hex_to_rgb(c)) for c in imglib.WEATHER_ROLES.values()}
+    files = sorted((PKG_DIR / "icons" / "weather").glob("*.png"))
+    assert len(files) == 16
+    for f in files:
+        im = Image.open(f).convert("RGBA")
+        assert im.size == (16, 16), f.name
+        colours = {(r, g, b) for _n, (r, g, b, a) in im.getcolors(256) if a == 255}
+        assert colours <= roles, (f.name, colours - roles)
+        assert all(a in (0, 255) for _n, (_r, _g, _b, a) in im.getcolors(256)), f.name
+
+
+def test_normalize_image_layer():
+    f = model.normalize_frame({"layers": [{
+        "type": "image", "path": "weather/sunny.png", "x": "5", "y": -3, "scale": 99, "tolerance": 999,
+        "recolor": {"#FFC800": "#00ff00", "#112233": "#112233", "bad": "#000000", "#ffffff": "nope"},
+    }]}, W, H)
+    lay = f["layers"][0]
+    assert lay["type"] == "image" and lay["scale"] == 16 and lay["tolerance"] == 255
+    assert lay["x"] == 5 and lay["y"] == -3
+    assert lay["recolor"] == {"#ffc800": "#00ff00"}  # identity, malformed and bad targets dropped
+    many = {f"#{i:06x}": f"#ff{i:04x}" for i in range(1, 80)}
+    lay = model.normalize_frame({"layers": [{"type": "image", "path": "a.png", "recolor": many}]}, W, H)["layers"][0]
+    assert len(lay["recolor"]) <= 32
+
+
+def _image_frame(**kw):
+    layer = {"type": "image", "path": "weather/sunny.png", "x": 4, "y": 2, **kw}
+    return model.normalize_frame({"layers": [layer]}, W, H)
+
+
+def test_image_layer_renders_recolors_and_scales(reg, tmp_path):
+    st = _store(tmp_path)
+    st.install_folder(PKG_DIR / "icons" / "weather", "weather")
+    base, _ = renderer.render_frame(_image_frame(), {}, reg, SIZE, st)
+    sun = imglib.hex_to_rgb(imglib.WEATHER_ROLES["sun"])
+    assert sun in set(base.get_flattened_data())
+    green, boxes = renderer.render_frame(
+        _image_frame(recolor={imglib.WEATHER_ROLES["sun"]: "#00ff00"}), {}, reg, SIZE, st)
+    assert sun not in set(green.get_flattened_data()) and (0, 255, 0) in set(green.get_flattened_data())
+    big, boxes = renderer.render_frame(_image_frame(scale=3), {}, reg, SIZE, st)
+    assert list(boxes.values()) == [[4, 2, 48, 48]]
+
+
+def test_image_layer_fallback_and_warnings(reg, tmp_path):
+    st = _store(tmp_path)
+    st.install_folder(PKG_DIR / "icons" / "weather", "weather")
+    frame = _image_frame(path="weather/nope.png", fallback="weather/unknown.png")
+    warn, used = {}, {}
+    img, _ = renderer.render_frame(frame, {}, reg, SIZE, st, warn, used)
+    lid = frame["layers"][0]["id"]
+    assert "fallback" in warn[lid] and used[lid] == "weather/unknown.png"
+    assert len(set(img.get_flattened_data())) > 1
+    frame = _image_frame(path="weather/nope.png", fallback="")
+    warn, used = {}, {}
+    img, boxes = renderer.render_frame(frame, {}, reg, SIZE, st, warn, used)
+    assert "left out" in warn[frame["layers"][0]["id"]] and not boxes and not used
+    assert set(img.get_flattened_data()) == {(0, 0, 0)}
+    # resolved (templated) path overrides the stored one
+    frame = _image_frame(path="weather/{{ x }}.png")
+    img, _ = renderer.render_frame(frame, {frame["layers"][0]["id"]: "weather/sunny.png"}, reg, SIZE, st)
+    assert len(set(img.get_flattened_data())) > 1
+    # no store at all: nothing drawn, no crash
+    img, _ = renderer.render_frame(_image_frame(), {}, reg, SIZE)
+    assert set(img.get_flattened_data()) == {(0, 0, 0)}
