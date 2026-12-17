@@ -9,6 +9,13 @@ publish:
       selector:
         config_entry:
           integration: led_playlist
+    playlist:
+      name: Playlist
+      description: Name (or id) of the saved playlist to publish. Leave empty to republish the one already on the display. Displays without a playlist of that name are skipped.
+      required: false
+      example: Night
+      selector:
+        text:
     force:
       name: Force
       description: Send even if nothing changed (uses a fresh playlist version so the display accepts it).

@@ -61,6 +61,8 @@ class Published:
     width: int
     height: int
     frames: list[tuple[int, bytes, int]] = field(default_factory=list)  # (encoding, payload, duration_ms)
+    playlist_id: str | None = None  # which saved playlist this came from (None: stored before playlists existed)
+    playlist_name: str | None = None
 
     @property
     def size_bytes(self) -> int:
@@ -72,6 +74,8 @@ class Published:
             "when": self.when,
             "width": self.width,
             "height": self.height,
+            "playlist_id": self.playlist_id,
+            "playlist_name": self.playlist_name,
             "frames": [
                 {"enc": e, "ms": ms, "payload": base64.b64encode(p).decode()} for e, p, ms in self.frames
             ],
@@ -88,6 +92,8 @@ class Published:
                 frames=[
                     (int(f["enc"]), base64.b64decode(f["payload"]), int(f["ms"])) for f in data["frames"]
                 ],
+                playlist_id=data.get("playlist_id") if isinstance(data.get("playlist_id"), str) else None,
+                playlist_name=data.get("playlist_name") if isinstance(data.get("playlist_name"), str) else None,
             )
         except (KeyError, TypeError, ValueError):
             return None
@@ -103,6 +109,8 @@ class PublishInfo:
     skipped: bool = False
     reason: str = ""
     warnings: list[str] = field(default_factory=list)
+    playlist_id: str | None = None
+    playlist_name: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -114,6 +122,8 @@ class PublishInfo:
             "skipped": self.skipped,
             "reason": self.reason,
             "warnings": self.warnings,
+            "playlist_id": self.playlist_id,
+            "playlist_name": self.playlist_name,
         }
 
 
@@ -139,7 +149,7 @@ class LedDisplay:
         self.entry = entry
         self.store: Store = Store(hass, STORE_VERSION, f"led_playlist.{entry.entry_id}")
         self.published_store: Store = Store(hass, STORE_VERSION, f"led_playlist.{entry.entry_id}.published")
-        self.playlist: dict = {}
+        self.library: dict = {"version": 2, "playlists": []}
         self.published: Published | None = None
         self.device_version: int | None = None
         self.fonts: FontRegistry | None = None
@@ -194,11 +204,15 @@ class LedDisplay:
             return FontRegistry(self._font_roots()), ImageStore(self.images_dir)
 
         self.fonts, self.images = await self.hass.async_add_executor_job(_init_dirs)
-        self.playlist = model.normalize_playlist(await self.store.async_load(), self.width, self.height)
+        self.library = model.normalize_library(await self.store.async_load(), self.width, self.height)
 
         pub = Published.from_store(await self.published_store.async_load())
         if pub and (pub.width, pub.height) == self.size:
             self.published = pub
+            if pub.playlist_id is None and len(self.library["playlists"]) == 1:
+                # published before playlists existed: it came from the one that was migrated to "Default"
+                only = self.library["playlists"][0]
+                pub.playlist_id, pub.playlist_name = only["id"], only["name"]
 
         topic = (self.conf.get(CONF_STATUS_TOPIC) or "").strip()
         if topic:
@@ -211,10 +225,81 @@ class LedDisplay:
         self._unsub.clear()
 
     # ------------------------------------------------------------- storage
-    async def async_set_playlist(self, raw: dict) -> dict:
-        self.playlist = model.normalize_playlist(raw, self.width, self.height)
-        await self.store.async_save(self.playlist)
-        return self.playlist
+    @property
+    def active(self) -> dict | None:
+        """The saved playlist that is on the display (last published), if it still exists."""
+        if self.published and self.published.playlist_id:
+            return model.find_playlist(self.library, self.published.playlist_id)
+        return None
+
+    def find(self, ref: Any = None) -> dict:
+        """A playlist by id or name; no ref means the active one, else the first. Raises LookupError."""
+        if ref in (None, ""):
+            return self.active or self.library["playlists"][0]
+        found = model.find_playlist(self.library, ref)
+        if found is None:
+            raise LookupError(f"No playlist {ref!r} on display {self.entry.title}")
+        return found
+
+    @property
+    def playlist(self) -> dict:
+        """The frames of the default (active, else first) playlist."""
+        return self.find()["playlist"]
+
+    def summaries(self) -> list[dict[str, Any]]:
+        active = self.active
+        return [
+            {
+                "id": p["id"],
+                "name": p["name"],
+                "frames": len(p["playlist"]["frames"]),
+                "active": active is not None and p["id"] == active["id"],
+            }
+            for p in self.library["playlists"]
+        ]
+
+    async def _save_library(self) -> None:
+        await self.store.async_save(self.library)
+
+    async def async_set_playlist(self, raw: dict, ref: Any = None) -> dict:
+        entry = self.find(ref)
+        entry["playlist"] = model.normalize_playlist(raw, self.width, self.height)
+        await self._save_library()
+        return entry["playlist"]
+
+    async def async_create_playlist(self, name: str, copy_from: Any = None) -> dict:
+        if len(self.library["playlists"]) >= model.MAX_PLAYLISTS:
+            raise ValueError(f"at most {model.MAX_PLAYLISTS} playlists per display")
+        source = self.find(copy_from)["playlist"] if copy_from else None
+        base = model.clean_playlist_name(name, "Playlist")
+        names = [p["name"] for p in self.library["playlists"]]
+        if source is None:
+            playlist = model.default_playlist(self.width, self.height)
+        else:  # ids only have to be unique within one playlist, so a plain copy is fine
+            playlist = model.normalize_playlist(source, self.width, self.height)
+        entry = {"id": model.new_id(), "name": model.unique_name(base, names), "playlist": playlist}
+        self.library["playlists"].append(entry)
+        await self._save_library()
+        return entry
+
+    async def async_rename_playlist(self, ref: Any, name: str) -> dict:
+        entry = self.find(ref)
+        others = [p["name"] for p in self.library["playlists"] if p is not entry]
+        entry["name"] = model.unique_name(model.clean_playlist_name(name, entry["name"]), others)
+        if self.published and self.published.playlist_id == entry["id"]:
+            self.published.playlist_name = entry["name"]
+            await self.published_store.async_save(self.published.to_store())
+        await self._save_library()
+        return entry
+
+    async def async_delete_playlist(self, ref: Any) -> None:
+        """Delete a saved playlist. If it is the one on the display, the display keeps showing it
+        (the published frames are independent) until another playlist is published."""
+        if len(self.library["playlists"]) <= 1:
+            raise ValueError("a display needs at least one playlist")
+        entry = self.find(ref)
+        self.library["playlists"].remove(entry)
+        await self._save_library()
 
     # ------------------------------------------------------------- templates
     def render_text(
@@ -273,10 +358,10 @@ class LedDisplay:
             "resolved": resolved,
         }
 
-    async def async_render_playlist(self) -> list[dict[str, Any]]:
-        """The saved playlist with templates as of now (draft; may differ from what is on the display)."""
+    async def async_render_playlist(self, ref: Any = None) -> list[dict[str, Any]]:
+        """A saved playlist with templates as of now (draft; may differ from what is on the display)."""
         frames = []
-        for frame in self.playlist["frames"]:
+        for frame in self.find(ref)["playlist"]["frames"]:
             frames.append(
                 {"id": frame["id"], "duration_ms": frame["duration_ms"], **await self.async_render_frame(frame)}
             )
@@ -342,10 +427,15 @@ class LedDisplay:
         return PublishInfo(
             version=pub.version, when=pub.when, frames=len(pub.frames), bytes=pub.size_bytes,
             encodings=[e for e, _, _ in pub.frames], skipped=skipped, reason=reason,
+            playlist_id=pub.playlist_id, playlist_name=pub.playlist_name,
         )
 
-    async def async_publish(self, *, force: bool = False, reason: str = "manual") -> PublishInfo:
-        """Evaluate the templates now, render, and stream the playlist to the display.
+    async def async_publish(
+        self, *, force: bool = False, reason: str = "manual", playlist: Any = None
+    ) -> PublishInfo:
+        """Evaluate the templates now, render, and stream a playlist to the display.
+
+        playlist: id or name of the saved playlist; default is the one already on the display (else the first).
 
         The result is frozen: it stays on the display until you publish again.
         force: use a fresh version id even if the pixels are unchanged (the display ignores an
@@ -355,7 +445,8 @@ class LedDisplay:
             if not await mqtt.async_wait_for_mqtt_client(self.hass):
                 raise RuntimeError("MQTT is not available")
 
-            frames = self.playlist["frames"]
+            entry = self.find(playlist)
+            frames = entry["playlist"]["frames"]
             texts: list[dict[str, str]] = []
             warnings: list[str] = []
             for n, frame in enumerate(frames, 1):
@@ -376,17 +467,24 @@ class LedDisplay:
             warnings.extend(image_problems)
 
             if self.published and version == self.published.version and not force:
+                if self.published.playlist_id != entry["id"]:  # same pixels, different playlist: remember which
+                    self.published.playlist_id, self.published.playlist_name = entry["id"], entry["name"]
+                    await self.published_store.async_save(self.published.to_store())
                 info = self._info(self.published, skipped=True, reason=reason)
                 info.warnings = warnings
                 self._notify(reason, warnings)
                 return info
 
-            pub = Published(version, time.time(), self.width, self.height, encoded)
+            pub = Published(
+                version, time.time(), self.width, self.height, encoded,
+                playlist_id=entry["id"], playlist_name=entry["name"],
+            )
             await self._send(pub)
             self.published = pub
             await self.published_store.async_save(pub.to_store())
             _LOGGER.info(
-                "Published playlist %08X: %d frames, %d bytes (%s)", version, len(encoded), pub.size_bytes, reason
+                "Published playlist %r %08X: %d frames, %d bytes (%s)",
+                entry["name"], version, len(encoded), pub.size_bytes, reason,
             )
             info = self._info(pub, skipped=False, reason=reason)
             info.warnings = warnings
@@ -457,6 +555,8 @@ class LedDisplay:
             "in_sync": (
                 self.device_version == pub.version if self.device_version is not None and pub else None
             ),
+            "playlist_id": pub.playlist_id if pub else None,
+            "playlist_name": pub.playlist_name if pub else None,
             "frame_topic": self.conf.get(CONF_FRAME_TOPIC) or DEFAULT_FRAME_TOPIC,
             "status_topic": self.conf.get(CONF_STATUS_TOPIC) or None,
         }

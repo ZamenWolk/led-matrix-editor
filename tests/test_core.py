@@ -472,3 +472,58 @@ def test_image_layer_fallback_and_warnings(reg, tmp_path):
     # no store at all: nothing drawn, no crash
     img, _ = renderer.render_frame(_image_frame(), {}, reg, SIZE)
     assert set(img.get_flattened_data()) == {(0, 0, 0)}
+
+
+# ---------------------------------------------------------------- playlist library
+def test_library_migrates_legacy_single_playlist():
+    legacy = model.default_playlist(W, H)
+    legacy["frames"][0]["name"] = "My frame"
+    lib = model.normalize_library(legacy, W, H)
+    assert lib["version"] == 2 and len(lib["playlists"]) == 1
+    only = lib["playlists"][0]
+    assert only["name"] == "Default" and only["playlist"]["frames"][0]["name"] == "My frame"
+
+
+def test_library_empty_or_garbage_gives_one_default():
+    for raw in (None, {}, [], "x", {"playlists": []}, {"playlists": ["x", 5, None]}, {"frames": []}):
+        lib = model.normalize_library(raw, W, H)
+        assert len(lib["playlists"]) == 1 and lib["playlists"][0]["name"] == "Default", raw
+        assert lib["playlists"][0]["playlist"]["frames"]
+
+
+def test_library_names_ids_unique_and_cleaned():
+    raw = {"playlists": [
+        {"id": "same", "name": "Night", "playlist": {}},
+        {"id": "same", "name": "night", "playlist": {}},
+        {"name": "  Night  ", "playlist": {}},
+        {"name": "", "playlist": {}},
+        {"name": "x" * 200, "playlist": {}},
+    ]}
+    lib = model.normalize_library(raw, W, H)
+    names = [p["name"] for p in lib["playlists"]]
+    ids = [p["id"] for p in lib["playlists"]]
+    assert len(set(n.casefold() for n in names)) == len(names) == 5
+    assert names[0] == "Night" and names[1] == "night 2" and names[2] == "Night 3"
+    assert len(set(ids)) == 5 and all(len(n) <= 60 for n in names)
+
+
+def test_library_limit_and_roundtrip():
+    raw = {"playlists": [{"name": f"P{i}", "playlist": {}} for i in range(80)]}
+    lib = model.normalize_library(raw, W, H)
+    assert len(lib["playlists"]) == model.MAX_PLAYLISTS
+    again = model.normalize_library(lib, W, H)
+    assert again == lib
+
+
+def test_find_playlist_by_id_then_name():
+    lib = model.normalize_library({"playlists": [
+        {"id": "aaa", "name": "Day", "playlist": {}}, {"id": "bbb", "name": "Night", "playlist": {}}]}, W, H)
+    assert model.find_playlist(lib, "bbb")["name"] == "Night"
+    assert model.find_playlist(lib, " night ")["id"] == "bbb"
+    for bad in ("nope", "", None, 3):
+        assert model.find_playlist(lib, bad) is None
+
+
+def test_unique_name():
+    assert model.unique_name("A", ["B"]) == "A"
+    assert model.unique_name("A", ["a", "A 2"]) == "A 3"

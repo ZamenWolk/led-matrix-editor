@@ -45,7 +45,31 @@ env.globals.update(
     now=lambda: datetime.now(),
 )
 
-playlist = model.normalize_playlist(json.loads(STORE.read_text()) if STORE.exists() else None, W, H)
+library = model.normalize_library(json.loads(STORE.read_text()) if STORE.exists() else None, W, H)
+active = {"id": None, "name": None}  # playlist on the (simulated) display
+
+
+def find(ref=None):
+    if ref in (None, ""):
+        return (model.find_playlist(library, active["id"]) if active["id"] else None) or library["playlists"][0]
+    found = model.find_playlist(library, ref)
+    if found is None:
+        raise LookupError(f"No playlist {ref!r}")
+    return found
+
+
+def summaries():
+    return [{"id": p["id"], "name": p["name"], "frames": len(p["playlist"]["frames"]), "active": p["id"] == active["id"]}
+            for p in library["playlists"]]
+
+
+def result(entry):
+    return {"playlists": summaries(), "playlist_id": entry["id"], "playlist_name": entry["name"],
+            "playlist": entry["playlist"], "status": status}
+
+
+def persist():
+    STORE.write_text(json.dumps(library))
 last_messages: list[bytes] = []
 status = {"version": None, "published_at": None, "frames": 0, "bytes": 0, "encodings": [], "skipped": False,
           "reason": "", "error": None, "device_version": None, "in_sync": None}
@@ -82,8 +106,9 @@ def render_frame(frame):
     return {"png": res["png"], "boxes": res["boxes"], "errors": {**errors, **res["image_warnings"]}, "resolved": resolved}
 
 
-def publish(force=False):
+def publish(entry, force=False):
     global last_messages
+    playlist = entry["playlist"]
     raws, enc = [], []
     for f in playlist["frames"]:
         texts, _ = resolve(f)
@@ -101,36 +126,61 @@ def publish(force=False):
         encoding.parse_message(m)  # firmware-equivalent validation
     import time
     status.update(version=f"{version:08X}", published_at=time.time(), frames=len(enc), bytes=sum(map(len, last_messages)),
-                  encodings=[e for e, _, _ in enc])
-    return {"playlist": playlist, "status": status, "info": status}
+                  encodings=[e for e, _, _ in enc], playlist_id=entry["id"], playlist_name=entry["name"])
+    active.update(id=entry["id"], name=entry["name"])
+    return {**result(entry), "info": {**status, "playlist_name": entry["name"]}}
 
 
 async def handle_ws(request):
-    global playlist
     msg = await request.json()
     t = msg["type"].split("/", 1)[1]
     try:
         if t == "list":
             res = [{"entry_id": "dev", "title": "Dev display", "width": W, "height": H}]
         elif t == "get":
-            res = {"title": "Dev display", "width": W, "height": H, "playlist": playlist, "status": status,
+            res = {"title": "Dev display", "width": W, "height": H, **result(find(msg.get("playlist_id"))),
                    "fonts": registry.list(), "fonts_dir": str(FONTS_DIR),
                    "images": images.list(), "images_dir": str(IMAGES_DIR), "weather_roles": imglib.WEATHER_ROLES}
         elif t == "save":
-            playlist = model.normalize_playlist(msg["playlist"], W, H)
-            STORE.write_text(json.dumps(playlist))
-            res = {"playlist": playlist}
+            entry = find(msg.get("playlist_id"))
+            entry["playlist"] = model.normalize_playlist(msg["playlist"], W, H)
+            persist()
+            res = {"playlist": entry["playlist"], "playlist_id": entry["id"]}
+        elif t == "playlist_create":
+            if msg.get("copy_from"):
+                src = find(msg["copy_from"])["playlist"]
+            else:
+                src = model.default_playlist(W, H)
+            entry = {"id": model.new_id(), "name": model.unique_name(model.clean_playlist_name(msg["name"]), [p["name"] for p in library["playlists"]]),
+                     "playlist": model.normalize_playlist(src, W, H)}
+            library["playlists"].append(entry)
+            persist()
+            res = result(entry)
+        elif t == "playlist_rename":
+            entry = find(msg["playlist_id"])
+            entry["name"] = model.unique_name(model.clean_playlist_name(msg["name"], entry["name"]), [p["name"] for p in library["playlists"] if p is not entry])
+            persist()
+            res = result(entry)
+        elif t == "playlist_delete":
+            if len(library["playlists"]) < 2:
+                raise ValueError("a display needs at least one playlist")
+            library["playlists"].remove(find(msg["playlist_id"]))
+            persist()
+            res = result(find())
         elif t == "render_frame":
             res = render_frame(msg["frame"])
         elif t == "preview":
-            res = {"width": W, "height": H, "frames": [
+            entry = find(msg.get("playlist_id"))
+            res = {"width": W, "height": H, "source": msg.get("source", "published"), "playlist_id": entry["id"],
+                   "playlist_name": entry["name"], "on_display": entry["id"] == active["id"], "frames": [
                 {"id": f["id"], "duration_ms": f["duration_ms"], **{k: v for k, v in render_frame(f).items() if k in ("png", "errors")}}
-                for f in playlist["frames"]]}
+                for f in entry["playlist"]["frames"]]}
         elif t == "publish":
+            entry = find(msg.get("playlist_id"))
             if "playlist" in msg:
-                playlist = model.normalize_playlist(msg["playlist"], W, H)
-                STORE.write_text(json.dumps(playlist))
-            res = publish(msg.get("force", False))
+                entry["playlist"] = model.normalize_playlist(msg["playlist"], W, H)
+                persist()
+            res = publish(entry, msg.get("force", False))
         elif t == "fonts":
             res = {"fonts": registry.scan() if msg.get("rescan") else registry.list(), "fonts_dir": str(FONTS_DIR)}
         elif t == "images":

@@ -22,11 +22,33 @@ def _display(hass: HomeAssistant, connection, msg: dict) -> LedDisplay | None:
     return entry.runtime_data
 
 
+def _entry_for(display: LedDisplay, connection, msg: dict, ref) -> dict | None:
+    """The playlist entry for an id/name (None = active, else first); sends an error if it does not exist."""
+    try:
+        return display.find(ref)
+    except LookupError as err:
+        connection.send_error(msg["id"], "not_found", str(err))
+        return None
+
+
+def _library_result(display: LedDisplay, entry: dict) -> dict:
+    return {
+        "playlists": display.summaries(),
+        "playlist_id": entry["id"],
+        "playlist_name": entry["name"],
+        "playlist": entry["playlist"],
+        "status": display.status(),
+    }
+
+
 def async_register_websocket(hass: HomeAssistant) -> None:
     for handler in (
         ws_list,
         ws_get,
         ws_save,
+        ws_playlist_create,
+        ws_playlist_rename,
+        ws_playlist_delete,
         ws_render_frame,
         ws_preview,
         ws_publish,
@@ -58,12 +80,18 @@ def ws_list(hass: HomeAssistant, connection, msg: dict) -> None:
 
 
 @websocket_api.websocket_command(
-    {vol.Required("type"): "led_playlist/get", vol.Required("entry_id"): str}
+    {
+        vol.Required("type"): "led_playlist/get",
+        vol.Required("entry_id"): str,
+        vol.Optional("playlist_id"): vol.Any(str, None),
+    }
 )
 @websocket_api.require_admin
 @websocket_api.async_response
 async def ws_get(hass: HomeAssistant, connection, msg: dict) -> None:
     if (display := _display(hass, connection, msg)) is None:
+        return
+    if (entry := _entry_for(display, connection, msg, msg.get("playlist_id"))) is None:
         return
     connection.send_result(
         msg["id"],
@@ -71,8 +99,7 @@ async def ws_get(hass: HomeAssistant, connection, msg: dict) -> None:
             "title": display.entry.title,
             "width": display.width,
             "height": display.height,
-            "playlist": display.playlist,
-            "status": display.status(),
+            **_library_result(display, entry),
             "fonts": display.fonts.list(),
             "fonts_dir": str(display.fonts_dir),
             "images": await display.async_list_images(),
@@ -83,15 +110,88 @@ async def ws_get(hass: HomeAssistant, connection, msg: dict) -> None:
 
 
 @websocket_api.websocket_command(
-    {vol.Required("type"): "led_playlist/save", vol.Required("entry_id"): str, vol.Required("playlist"): dict}
+    {
+        vol.Required("type"): "led_playlist/save",
+        vol.Required("entry_id"): str,
+        vol.Required("playlist"): dict,
+        vol.Optional("playlist_id"): vol.Any(str, None),
+    }
 )
 @websocket_api.require_admin
 @websocket_api.async_response
 async def ws_save(hass: HomeAssistant, connection, msg: dict) -> None:
     if (display := _display(hass, connection, msg)) is None:
         return
-    playlist = await display.async_set_playlist(msg["playlist"])
-    connection.send_result(msg["id"], {"playlist": playlist})
+    if (entry := _entry_for(display, connection, msg, msg.get("playlist_id"))) is None:
+        return
+    playlist = await display.async_set_playlist(msg["playlist"], entry["id"])
+    connection.send_result(msg["id"], {"playlist": playlist, "playlist_id": entry["id"]})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "led_playlist/playlist_create",
+        vol.Required("entry_id"): str,
+        vol.Required("name"): str,
+        vol.Optional("copy_from"): vol.Any(str, None),
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_playlist_create(hass: HomeAssistant, connection, msg: dict) -> None:
+    """New empty playlist, or a copy of ``copy_from`` (id or name)."""
+    if (display := _display(hass, connection, msg)) is None:
+        return
+    if msg.get("copy_from") and _entry_for(display, connection, msg, msg["copy_from"]) is None:
+        return
+    try:
+        entry = await display.async_create_playlist(msg["name"], msg.get("copy_from"))
+    except ValueError as err:
+        connection.send_error(msg["id"], "invalid", str(err))
+        return
+    connection.send_result(msg["id"], _library_result(display, entry))
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "led_playlist/playlist_rename",
+        vol.Required("entry_id"): str,
+        vol.Required("playlist_id"): str,
+        vol.Required("name"): str,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_playlist_rename(hass: HomeAssistant, connection, msg: dict) -> None:
+    if (display := _display(hass, connection, msg)) is None:
+        return
+    if _entry_for(display, connection, msg, msg["playlist_id"]) is None:
+        return
+    entry = await display.async_rename_playlist(msg["playlist_id"], msg["name"])
+    connection.send_result(msg["id"], _library_result(display, entry))
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "led_playlist/playlist_delete",
+        vol.Required("entry_id"): str,
+        vol.Required("playlist_id"): str,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_playlist_delete(hass: HomeAssistant, connection, msg: dict) -> None:
+    """Delete a saved playlist. Returns the library with the new default selection."""
+    if (display := _display(hass, connection, msg)) is None:
+        return
+    if _entry_for(display, connection, msg, msg["playlist_id"]) is None:
+        return
+    try:
+        await display.async_delete_playlist(msg["playlist_id"])
+    except ValueError as err:
+        connection.send_error(msg["id"], "invalid", str(err))
+        return
+    connection.send_result(msg["id"], _library_result(display, display.find()))
 
 
 @websocket_api.websocket_command(
@@ -110,23 +210,31 @@ async def ws_render_frame(hass: HomeAssistant, connection, msg: dict) -> None:
         vol.Required("type"): "led_playlist/preview",
         vol.Required("entry_id"): str,
         vol.Optional("source", default="published"): vol.In(["published", "draft"]),
+        vol.Optional("playlist_id"): vol.Any(str, None),
     }
 )
 @websocket_api.async_response
 async def ws_preview(hass: HomeAssistant, connection, msg: dict) -> None:
     """Frames for the Lovelace card (read-only, so dashboards for non-admins work).
 
-    published: exactly what was last sent to the display (templates frozen at publish time)
-    draft:     the saved playlist with templates evaluated now
+    published: exactly what was last sent to the display (templates frozen at publish time). With
+               playlist_id (id or name) set, only if that playlist is the one on the display.
+    draft:     a saved playlist (playlist_id, else the active one) with templates evaluated now
     """
     if (display := _display(hass, connection, msg)) is None:
         return
+    ref = msg.get("playlist_id")
+    entry = _entry_for(display, connection, msg, ref)
+    if entry is None:
+        return
+    pub = display.published
+    on_display = bool(pub) and (not ref or pub.playlist_id == entry["id"])
     if msg["source"] == "published":
-        frames = await display.async_published_preview()
+        frames = await display.async_published_preview() if on_display else []
     else:
         frames = [
             {"id": f["id"], "duration_ms": f["duration_ms"], "png": f["png"], "errors": f["errors"]}
-            for f in await display.async_render_playlist()
+            for f in await display.async_render_playlist(entry["id"])
         ]
     connection.send_result(
         msg["id"],
@@ -134,7 +242,11 @@ async def ws_preview(hass: HomeAssistant, connection, msg: dict) -> None:
             "width": display.width,
             "height": display.height,
             "source": msg["source"],
-            "published_at": display.published.when if display.published else None,
+            "published_at": pub.when if pub else None,
+            "playlist_id": entry["id"],
+            "playlist_name": entry["name"],
+            "on_display": on_display,
+            "displayed_playlist": pub.playlist_name if pub else None,
             "frames": frames,
         },
     )
@@ -146,6 +258,7 @@ async def ws_preview(hass: HomeAssistant, connection, msg: dict) -> None:
         vol.Required("entry_id"): str,
         vol.Optional("force", default=False): bool,
         vol.Optional("playlist"): dict,
+        vol.Optional("playlist_id"): vol.Any(str, None),
     }
 )
 @websocket_api.require_admin
@@ -153,15 +266,19 @@ async def ws_preview(hass: HomeAssistant, connection, msg: dict) -> None:
 async def ws_publish(hass: HomeAssistant, connection, msg: dict) -> None:
     if (display := _display(hass, connection, msg)) is None:
         return
+    if (entry := _entry_for(display, connection, msg, msg.get("playlist_id"))) is None:
+        return
     if "playlist" in msg:  # editor: save + publish in one round trip
-        await display.async_set_playlist(msg["playlist"])
+        await display.async_set_playlist(msg["playlist"], entry["id"])
     try:
-        info = await display.async_publish(force=msg["force"], reason="editor")
+        info = await display.async_publish(force=msg["force"], reason="editor", playlist=entry["id"])
     except Exception as err:  # noqa: BLE001 - surface any failure to the UI
         _LOGGER.warning("Publish failed: %s", err)
         connection.send_error(msg["id"], "publish_failed", str(err))
         return
-    connection.send_result(msg["id"], {"playlist": display.playlist, "status": display.status(), "info": info.as_dict()})
+    connection.send_result(
+        msg["id"], {**_library_result(display, entry), "info": info.as_dict()}
+    )
 
 
 @websocket_api.websocket_command(

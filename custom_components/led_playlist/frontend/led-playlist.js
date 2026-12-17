@@ -79,6 +79,8 @@ class LedPlaylistPanel extends HTMLElement {
     this.w = 128;
     this.h = 64;
     this.playlist = { frames: [] };
+    this.playlists = [];
+    this.playlistId = null;
     this.frameIdx = 0;
     this.layerId = null;
     this.tool = "pencil";
@@ -152,10 +154,21 @@ class LedPlaylistPanel extends HTMLElement {
     await this._loadEntry(id);
   }
 
-  async _loadEntry(id) {
+  async _loadEntry(id, playlistId) {
     this.entryId = id;
     localStorage.setItem("led_playlist_entry", id);
-    const res = await this._ws("get", { entry_id: id });
+    const want = playlistId || localStorage.getItem("led_playlist_pl_" + id);
+    let res;
+    try {
+      res = await this._ws("get", { entry_id: id, ...(want ? { playlist_id: want } : {}) });
+    } catch (e) {
+      if (!want) throw e;
+      res = await this._ws("get", { entry_id: id }); // remembered playlist was deleted
+    }
+    this.playlists = res.playlists || [];
+    this.playlistId = res.playlist_id;
+    localStorage.setItem("led_playlist_pl_" + id, this.playlistId);
+    this._renderPlaylistSelect();
     this.w = res.width;
     this.h = res.height;
     this.comp.width = this.w;
@@ -236,6 +249,8 @@ class LedPlaylistPanel extends HTMLElement {
         <ha-menu-button></ha-menu-button>
         <div class="title">LED Playlist</div>
         <select id="display"></select>
+        <select id="plsel" title="Playlist (the display holds one playlist at a time)"></select>
+        <button id="plBtn" title="Create, rename, duplicate or delete playlists">Playlists…</button>
         <span class="grow"></span>
         <span id="status"></span>
         <button id="undo" title="Undo (Ctrl+Z)">Undo</button>
@@ -284,6 +299,7 @@ class LedPlaylistPanel extends HTMLElement {
       </main>
       <dialog id="fontDlg"></dialog>
       <dialog id="imgDlg"></dialog>
+      <dialog id="plDlg"></dialog>
       <datalist id="ents"></datalist>
     </div>`;
     this._menu = this.shadowRoot.querySelector("ha-menu-button");
@@ -293,7 +309,13 @@ class LedPlaylistPanel extends HTMLElement {
 
   _bind() {
     const $ = (id) => this.$(id);
-    $("display").addEventListener("change", (e) => this._loadEntry(e.target.value).catch((er) => this._status(errText(er), "err")));
+    $("display").addEventListener("change", async (e) => {
+      const next = e.target.value;
+      if (this.dirty && !(await this._save())) { e.target.value = this.entryId; return; } // never drop edits silently
+      this._loadEntry(next).catch((er) => this._status(errText(er), "err"));
+    });
+    $("plsel").addEventListener("change", (e) => this._switchPlaylist(e.target.value));
+    $("plBtn").onclick = () => this._openPlaylists();
     $("undo").onclick = () => this._undo();
     $("redo").onclick = () => this._redo();
     $("save").onclick = () => this._save();
@@ -372,7 +394,7 @@ class LedPlaylistPanel extends HTMLElement {
   _status(msg, kind = "") { const s = this.$("status"); s.textContent = msg; s.className = kind; s.title = msg; }
   _showStatus(st) {
     if (!st) return;
-    let t = st.version ? `Published ${st.version}` : "Not published yet";
+    let t = st.version ? `On display: ${st.playlist_name ? st.playlist_name + " " : ""}${st.version}` : "Not published yet";
     if (st.frames) t += `, ${st.frames} frame(s), ${(st.bytes / 1024).toFixed(1)} KB`;
     if (st.device_version != null) t += st.in_sync ? " | display in sync" : ` | display reports ${st.device_version}`;
     this._status(t, st.in_sync === false ? "err" : "");
@@ -978,28 +1000,127 @@ class LedPlaylistPanel extends HTMLElement {
   }
 
   /* --------------------------------------------------------- save / publish */
+  /** Resolves to true when the playlist is stored. */
   async _save() {
     this._syncPixels();
     try {
-      await this._ws("save", { entry_id: this.entryId, playlist: this.playlist });
+      await this._ws("save", { entry_id: this.entryId, playlist_id: this.playlistId, playlist: this.playlist });
       this._setDirty(false);
+      this._noteFrames();
       this._status("Saved", "ok");
-    } catch (e) { this._status("Save failed: " + errText(e), "err"); }
+      return true;
+    } catch (e) { this._status("Save failed: " + errText(e), "err"); return false; }
+  }
+  _noteFrames() {
+    const p = this.playlists.find((x) => x.id === this.playlistId);
+    if (p) p.frames = this.playlist.frames.length;
+  }
+  _renderPlaylistSelect() {
+    const sel = this.$("plsel");
+    sel.innerHTML = this.playlists.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}${p.active ? " (on display)" : ""}</option>`).join("");
+    sel.value = this.playlistId;
+    const cur = this.playlists.find((p) => p.id === this.playlistId);
+    this.$("publish").title = `Save, render and send ${cur ? '"' + cur.name + '"' : "this playlist"} to the display over MQTT (replaces what is on it)`;
+  }
+  async _switchPlaylist(id) {
+    if (!id || id === this.playlistId) return;
+    if (this.dirty && !(await this._save())) { this.$("plsel").value = this.playlistId; return; }
+    try { await this._loadEntry(this.entryId, id); } catch (e) { this._status(errText(e), "err"); }
   }
   async _publish(force = false) {
     this._syncPixels();
     this._status("Publishing…");
     this.$("publish").disabled = true;
     try {
-      const r = await this._ws("publish", { entry_id: this.entryId, playlist: this.playlist, force });
+      const r = await this._ws("publish", { entry_id: this.entryId, playlist_id: this.playlistId, playlist: this.playlist, force });
       this._setDirty(false);
+      this.playlists = r.playlists || this.playlists;
+      this._renderPlaylistSelect();
       const i = r.info;
       const enc = i.encodings.filter((e) => e === 1).length;
-      const base = i.skipped ? `Unchanged (version ${i.version}), nothing sent. Shift+click to force.` : `Published ${i.version}: ${i.frames} frame(s), ${(i.bytes / 1024).toFixed(1)} KB (${enc} RLE)`;
+      const base = i.skipped ? `Unchanged (version ${i.version}), nothing sent. Shift+click to force.` : `Published "${i.playlist_name}" ${i.version}: ${i.frames} frame(s), ${(i.bytes / 1024).toFixed(1)} KB (${enc} RLE)`;
       const w = i.warnings || [];
       this._status(w.length ? `${base} | ${w.length} warning(s): ${w.join(" ; ")}` : base, w.length ? "err" : "ok");
     } catch (e) { this._status("Publish failed: " + errText(e), "err"); }
     this.$("publish").disabled = false;
+  }
+
+  /* ------------------------------------------------------------- playlists */
+  _openPlaylists() {
+    const dlg = this.$("plDlg");
+    let armed = null; // playlist id whose Delete button is waiting for a second click
+    const render = (msg = "", err = false) => {
+      dlg.innerHTML = `
+        <h3 style="margin-top:0">Playlists</h3>
+        <div class="hint">The display holds one playlist at a time. <b>Save &amp; publish</b> sends the open playlist and replaces what is on the display.
+          The card and the automatic resend follow the playlist that is on the display. Automations can switch with
+          <code>led_playlist.publish</code> and <code>playlist: "${esc(this.playlists[0]?.name || "Name")}"</code>.</div>
+        <div class="sec"><h4>Your playlists (${this.playlists.length})</h4>
+          ${this.playlists.map((p) => `
+            <div class="row" data-id="${esc(p.id)}" style="align-items:center;flex-wrap:nowrap">
+              <input type="text" data-pl="name" value="${esc(p.name)}" maxlength="60" style="flex:0 0 190px;width:190px" title="Edit to rename">
+              <span class="hint" style="flex:1;white-space:nowrap">${p.frames} frame(s)${p.active ? ", on display" : ""}${p.id === this.playlistId ? ", open" : ""}</span>
+              <button data-pl="open" ${p.id === this.playlistId ? "disabled" : ""}>Open</button>
+              <button data-pl="dup">Duplicate</button>
+              <button data-pl="del" ${this.playlists.length < 2 ? "disabled" : ""}>${armed === p.id ? "Really delete?" : "Delete"}</button>
+            </div>`).join("")}
+        </div>
+        <div class="sec"><h4>New playlist</h4>
+          <div class="row"><input type="text" id="plNew" placeholder="Night" maxlength="60" style="flex:3"><button class="primary" id="plAdd">Create empty</button></div>
+        </div>
+        <div id="plMsg" class="hint" style="${err ? "color:var(--error-color,#c00)" : ""}">${esc(msg)}</div>
+        <div class="row" style="justify-content:flex-end"><button id="plClose">Close</button></div>`;
+      dlg.querySelector("#plClose").onclick = () => dlg.close();
+      const apply = async (r, m) => { // r: a library result
+        this.playlists = r.playlists;
+        this._renderPlaylistSelect();
+        render(m);
+      };
+      const run = async (fn) => { try { await fn(); } catch (e) { armed = null; render(errText(e), true); } };
+      dlg.querySelector("#plAdd").onclick = () => run(async () => {
+        const name = dlg.querySelector("#plNew").value.trim();
+        if (!name) return render("Give the playlist a name", true);
+        if (this.dirty && !(await this._save())) return render("Could not save the open playlist first", true);
+        const r = await this._ws("playlist_create", { entry_id: this.entryId, name });
+        dlg.close();
+        await this._loadEntry(this.entryId, r.playlist_id);
+        this._status(`Created "${r.playlist_name}"`, "ok");
+      });
+      dlg.querySelectorAll("[data-pl]").forEach((el) => {
+        const id = el.closest("[data-id]")?.dataset.id;
+        const act = el.dataset.pl;
+        if (act === "name") {
+          el.onchange = () => run(async () => {
+            const r = await this._ws("playlist_rename", { entry_id: this.entryId, playlist_id: id, name: el.value });
+            await apply(r, `Renamed to "${r.playlist_name}"`);
+          });
+        } else if (act === "open") {
+          el.onclick = () => run(async () => { dlg.close(); await this._switchPlaylist(id); });
+        } else if (act === "dup") {
+          el.onclick = () => run(async () => {
+            if (this.dirty && !(await this._save())) return render("Could not save the open playlist first", true);
+            const src = this.playlists.find((x) => x.id === id);
+            const r = await this._ws("playlist_create", { entry_id: this.entryId, name: (src?.name || "Playlist") + " copy", copy_from: id });
+            dlg.close();
+            await this._loadEntry(this.entryId, r.playlist_id);
+            this._status(`Created "${r.playlist_name}"`, "ok");
+          });
+        } else if (act === "del") {
+          el.onclick = () => run(async () => {
+            if (armed !== id) { armed = id; render("Click Delete again to confirm. This cannot be undone."); setTimeout(() => { if (armed === id) { armed = null; if (dlg.open) render(); } }, 4000); return; }
+            armed = null;
+            const wasActive = this.playlists.find((x) => x.id === id)?.active;
+            const wasOpen = id === this.playlistId;
+            const r = await this._ws("playlist_delete", { entry_id: this.entryId, playlist_id: id });
+            if (wasOpen) { dlg.close(); await this._loadEntry(this.entryId, r.playlist_id); }
+            else await apply(r, "Deleted");
+            if (wasActive) this._status("Deleted. The display keeps showing it until you publish another playlist.", "ok");
+          });
+        }
+      });
+    };
+    render();
+    dlg.showModal();
   }
 
   /* ---------------------------------------------------------------- images */
@@ -1134,11 +1255,14 @@ class LedPlaylistCard extends HTMLElement {
     try {
       this._entryId = this._entryId || (await this._entry());
       if (!this._entryId) { this.shadowRoot.getElementById("info").textContent = "No LED Playlist display configured"; return; }
-      const r = await this._hass.connection.sendMessagePromise({ type: WS + "preview", entry_id: this._entryId, source: this._config.source === "draft" ? "draft" : "published" });
+      const r = await this._hass.connection.sendMessagePromise({ type: WS + "preview", entry_id: this._entryId, source: this._config.source === "draft" ? "draft" : "published", ...(this._config.playlist ? { playlist_id: this._config.playlist } : {}) });
       this._w = r.width; this._h = r.height;
+      this._plName = r.playlist_name;
       if (!r.frames.length) {
         this._frames = [];
-        this.shadowRoot.getElementById("info").textContent = "Nothing published yet";
+        this.shadowRoot.getElementById("info").textContent = r.source === "published" && r.published_at && r.on_display === false
+          ? `"${r.playlist_name}" is not on the display (showing: ${r.displayed_playlist || "unknown"})`
+          : "Nothing published yet";
         const cv0 = this.shadowRoot.getElementById("cv");
         cv0.getContext("2d").clearRect(0, 0, cv0.width, cv0.height);
         return;
@@ -1164,7 +1288,7 @@ class LedPlaylistCard extends HTMLElement {
       const css = cv.getBoundingClientRect().width || 400;
       const scale = clamp(Math.round((css * (window.devicePixelRatio || 1)) / this._w), 2, 10);
       paintDisplay(cv, f.c, this._w, this._h, { led: this._config.led, scale });
-      this.shadowRoot.getElementById("info").textContent = `Frame ${this._i + 1}/${this._frames.length}${f.errors ? " (template error)" : ""}${this._config.source === "draft" ? " (draft)" : this._published_at ? " | published " + new Date(this._published_at * 1000).toLocaleString() : ""}`;
+      this.shadowRoot.getElementById("info").textContent = `Frame ${this._i + 1}/${this._frames.length}${f.errors ? " (template error)" : ""}${this._config.source === "draft" ? " (draft)" : this._published_at ? " | published " + new Date(this._published_at * 1000).toLocaleString() : ""}${this._plName ? " | " + this._plName : ""}`;
       this._i++;
       this._later(step, Math.max(50, f.ms));
     };
@@ -1172,7 +1296,7 @@ class LedPlaylistCard extends HTMLElement {
   }
   async _publish() {
     const info = this.shadowRoot.getElementById("info");
-    try { await this._hass.connection.sendMessagePromise({ type: WS + "publish", entry_id: this._entryId }); info.textContent = "Published"; }
+    try { await this._hass.connection.sendMessagePromise({ type: WS + "publish", entry_id: this._entryId, ...(this._config.playlist ? { playlist_id: this._config.playlist } : {}) }); info.textContent = "Published"; }
     catch (e) { info.textContent = errText(e); }
   }
 }
