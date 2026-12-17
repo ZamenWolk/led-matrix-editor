@@ -549,3 +549,68 @@ def test_find_playlist_by_id_then_name():
 def test_unique_name():
     assert model.unique_name("A", ["B"]) == "A"
     assert model.unique_name("A", ["a", "A 2"]) == "A 3"
+
+
+# ---------------------------------------------------------------- image sizing
+def test_target_size_modes():
+    ts = imglib.target_size
+    assert ts(16, 16, "scale", 3, 0, 0) == (48, 48)
+    assert ts(16, 8, "scale", 1.5, 0, 0) == (24, 12)
+    assert ts(100, 50, "scale", 0.5, 0, 0) == (50, 25)
+    assert ts(100, 50, "width", 9, 32, 99) == (32, 16)      # height follows
+    assert ts(100, 50, "height", 9, 99, 10) == (20, 10)     # width follows
+    assert ts(100, 50, "exact", 9, 30, 40) == (30, 40)      # may stretch
+    assert ts(3, 3, "scale", 0.05, 0, 0) == (1, 1)          # never 0
+    assert ts(500, 500, "scale", 16, 0, 0) == (imglib.MAX_TARGET_SIDE,) * 2
+    assert ts(10, 10, "bogus", 2, 0, 0) == (20, 20)         # unknown mode behaves as scale
+
+
+def test_resize_crisp_makes_no_new_colours_and_smooth_blends():
+    im = Image.new("RGBA", (8, 8), (255, 0, 0, 255))
+    for y in range(8):
+        for x in range(4, 8):
+            im.putpixel((x, y), (0, 0, 255, 255))
+    crisp = imglib.resize_image(im, (12, 12), smooth=False)
+    assert {p[:3] for p in crisp.get_flattened_data()} == {(255, 0, 0), (0, 0, 255)}
+    smooth = imglib.resize_image(im, (12, 12), smooth=True)
+    assert len({p[:3] for p in smooth.get_flattened_data()}) > 2          # blended edge between the halves
+    assert imglib.resize_image(im, im.size, smooth=True) is im  # same size: untouched
+
+
+def test_resize_smooth_alpha_stays_binary_and_edges_are_not_dark():
+    im = Image.new("RGBA", (20, 20), (0, 0, 0, 0))
+    for y in range(5, 15):
+        for x in range(5, 15):
+            im.putpixel((x, y), (255, 200, 0, 255))
+    out = imglib.resize_image(im, (7, 7), smooth=True)
+    assert {p[3] for p in out.get_flattened_data()} <= {0, 255}
+    opaque = [p[:3] for p in out.get_flattened_data() if p[3] == 255]
+    assert opaque and all(r == 255 and 195 <= g <= 205 and b == 0 for r, g, b in opaque)  # no dark fringe, no ringing
+
+
+def test_normalize_image_fit_fields():
+    lay = model.normalize_frame({"layers": [{"type": "image", "path": "a.png", "fit": "width", "w": 40,
+                                             "h": 99999, "scale": 2.456, "resize": "smooth"}]}, W, H)["layers"][0]
+    assert (lay["fit"], lay["w"], lay["h"], lay["scale"], lay["resize"]) == ("width", 40, 1024, 2.46, "smooth")
+    lay = model.normalize_frame({"layers": [{"type": "image", "path": "a.png", "fit": "nope", "scale": "x",
+                                             "resize": 5, "w": -3}]}, W, H)["layers"][0]
+    assert (lay["fit"], lay["scale"], lay["resize"], lay["w"]) == ("scale", 1, "crisp", 1)
+    lay = model.normalize_frame({"layers": [{"type": "image", "path": "a.png", "scale": float("nan")}]}, W, H)["layers"][0]
+    assert lay["scale"] == 1
+    old = model.normalize_frame({"layers": [{"type": "image", "path": "a.png", "scale": 4}]}, W, H)["layers"][0]
+    assert old["fit"] == "scale" and old["scale"] == 4 and old["resize"] == "crisp"  # layers saved before this feature
+
+
+def test_image_layer_fit_width_and_fractional_scale(reg, tmp_path):
+    st = _store(tmp_path)
+    st.install_folder(PKG_DIR / "icons" / "weather", "weather")
+    _img, boxes = renderer.render_frame(_image_frame(fit="width", w=40), {}, reg, SIZE, st)
+    assert list(boxes.values()) == [[4, 2, 40, 40]]
+    _img, boxes = renderer.render_frame(_image_frame(scale=1.5), {}, reg, SIZE, st)
+    assert list(boxes.values()) == [[4, 2, 24, 24]]
+    img, boxes = renderer.render_frame(_image_frame(fit="exact", w=30, h=10, resize="smooth"), {}, reg, SIZE, st)
+    assert list(boxes.values()) == [[4, 2, 30, 10]] and len(set(img.get_flattened_data())) > 1
+    # recolouring happens before resizing, so the new colour survives a smooth resize of flat art
+    green, _ = renderer.render_frame(
+        _image_frame(fit="width", w=32, resize="smooth", recolor={imglib.WEATHER_ROLES["sun"]: "#00ff00"}), {}, reg, SIZE, st)
+    assert (0, 255, 0) in set(green.get_flattened_data())

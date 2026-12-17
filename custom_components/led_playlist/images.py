@@ -98,6 +98,41 @@ def recolor(
     return Image.frombytes("RGBA", im.size, flat)
 
 
+MAX_TARGET_SIDE = 1024
+
+
+def target_size(iw: int, ih: int, fit: str, scale: float, w: int, h: int) -> tuple[int, int]:
+    """Size an ``iw`` x ``ih`` image is drawn at.
+
+    fit "scale": both sides times ``scale``; "width" / "height": that side is ``w`` / ``h`` pixels and the
+    other keeps the aspect ratio; "exact": ``w`` x ``h`` (may stretch). Never below 1 px or above 1024 px.
+    """
+    if fit == "width":
+        tw, th = w, ih * w / iw
+    elif fit == "height":
+        tw, th = iw * h / ih, h
+    elif fit == "exact":
+        tw, th = w, h
+    else:
+        tw, th = iw * scale, ih * scale
+    clamp = lambda v: max(1, min(MAX_TARGET_SIDE, round(v)))  # noqa: E731
+    return clamp(tw), clamp(th)
+
+
+def resize_image(im: Image.Image, size: tuple[int, int], smooth: bool) -> Image.Image:
+    """Crisp: nearest neighbour (blocky, no new colours). Smooth: Hamming when shrinking, bilinear when
+    enlarging (blends colours; both avoid the over/undershoot ringing of Lanczos/bicubic on flat art).
+    The alpha is thresholded again because the panel has no half-lit pixels."""
+    if size == im.size:
+        return im
+    if not smooth:
+        return im.resize(size, Image.Resampling.NEAREST)
+    shrinking = size[0] * size[1] < im.width * im.height
+    out = im.resize(size, Image.Resampling.HAMMING if shrinking else Image.Resampling.BILINEAR)
+    out.putalpha(out.getchannel("A").point(lambda a: 255 if a >= 128 else 0))
+    return out
+
+
 def scale_nearest(im: Image.Image, factor: int) -> Image.Image:
     if factor <= 1:
         return im
