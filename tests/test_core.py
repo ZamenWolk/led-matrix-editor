@@ -614,3 +614,167 @@ def test_image_layer_fit_width_and_fractional_scale(reg, tmp_path):
     green, _ = renderer.render_frame(
         _image_frame(fit="width", w=32, resize="smooth", recolor={imglib.WEATHER_ROLES["sun"]: "#00ff00"}), {}, reg, SIZE, st)
     assert (0, 255, 0) in set(green.get_flattened_data())
+
+
+# ---------------------------------------------------------------- Material icons
+import json as _json  # noqa: E402
+
+from led_playlist_core import mdi as mdilib, svgpath  # noqa: E402
+
+SQUARE = "M4 4H20V20H4Z"
+SQUARE_HOLE = "M2 2H22V22H2Z M8 8V16H16V8Z"          # inner square wound the other way: a hole
+SQUARE_OVERLAP = "M2 2H22V22H2Z M8 8H16V16H8Z"       # same winding: nonzero keeps it filled (even-odd would not)
+CIRCLE = "M12 2A10 10 0 1 1 12 22A10 10 0 1 1 12 2Z"
+
+
+def test_svgpath_parses_commands_relative_and_implicit():
+    assert svgpath.parse_path(SQUARE) == [[(4, 4), (20, 4), (20, 20), (4, 20)]]
+    assert svgpath.parse_path("m4 4h16v16h-16z") == svgpath.parse_path(SQUARE)
+    assert svgpath.parse_path("M4 4 20 4 20 20 4 20Z") == svgpath.parse_path(SQUARE)      # implicit lineto
+    assert svgpath.parse_path("M4,4L20,4L20,20L4,20Z") == svgpath.parse_path(SQUARE)
+    assert len(svgpath.parse_path(SQUARE_HOLE)) == 2
+    curves = svgpath.parse_path("M4 12C4 4 20 4 20 12S4 20 4 12Q12 22 20 12T4 12Z")
+    assert len(curves) == 1 and len(curves[0]) > 40
+
+
+def test_svgpath_arcs_including_compact_flags():
+    a = svgpath.parse_path("M12 2a10 10 0 1 1 0 20a10 10 0 1 1 0-20Z")
+    b = svgpath.parse_path("M12 2a10 10 0 11 0 20a10 10 0 11 0-20Z")                      # flags glued: "11"
+    assert len(a) == 1 and len(a[0]) > 20 and a == b
+    assert all(abs(((x - 12) ** 2 + (y - 12) ** 2) ** 0.5 - 10) < 0.05 for x, y in a[0])
+
+
+def test_svgpath_rejects_garbage():
+    for bad in ("M4 4X5 5", "M4 4L", "M4 4A1 1 0 2 1 5 5", "M a b"):
+        with pytest.raises(svgpath.PathError):
+            svgpath.parse_path(bad)
+    assert svgpath.parse_path("") == [] and svgpath.parse_path("M4 4L5 5Z") == []          # nothing to fill
+
+
+def test_svgpath_fill_rules():
+    cov = svgpath.coverage(svgpath.parse_path(SQUARE), 24)
+    assert cov[12][12] == pytest.approx(1.0) and cov[2][2] == 0 and cov[4][4] == pytest.approx(1.0) and cov[3][4] == 0
+    hole = svgpath.coverage(svgpath.parse_path(SQUARE_HOLE), 24)
+    assert hole[12][12] == 0 and hole[4][4] == pytest.approx(1.0)                          # ring filled, centre empty
+    union = svgpath.coverage(svgpath.parse_path(SQUARE_OVERLAP), 24)
+    assert union[12][12] == pytest.approx(1.0)                                              # nonzero, not even-odd
+
+
+def test_svgpath_circle_area_and_antialiasing():
+    import math
+    cov = svgpath.coverage(svgpath.parse_path(CIRCLE), 48)
+    area = sum(map(sum, cov)) / (2.0 ** 2)                                                  # 48 px for 24 units
+    assert area == pytest.approx(math.pi * 100, rel=0.01)
+    assert any(0.05 < v < 0.95 for row in cov for v in row)                                 # partial pixels on the rim
+
+
+def test_svgpath_rasterize_mask():
+    m = svgpath.rasterize(SQUARE, 24)
+    assert m.mode == "L" and m.size == (24, 24) and m.getpixel((12, 12)) == 255 and m.getpixel((1, 1)) == 0
+    assert svgpath.rasterize(SQUARE, 24) is m                                               # cached
+    with pytest.raises(svgpath.PathError):
+        svgpath.rasterize("M1 1Q", 16)
+
+
+def _mdi_store(tmp_path):
+    root = tmp_path / "mdi"
+    root.mkdir()
+    (root / "iconMetadata.json").write_text(_json.dumps(
+        {"version": "x", "parts": [{"file": "aaa"}, {"start": "m", "file": "bbb"}]}))
+    (root / "aaa.json").write_text(_json.dumps({"account": SQUARE, "help-circle-outline": CIRCLE, "zebra": SQUARE_HOLE}))
+    (root / "bbb.json").write_text(_json.dumps({"motion": SQUARE, "weather-sunny": CIRCLE, "weather-night": SQUARE}))
+    (root / "iconList.json").write_text(_json.dumps([
+        {"name": "account", "keywords": ["person", "user"]},
+        {"name": "weather-sunny", "keywords": ["day", "sun"]},
+        {"name": "weather-night", "keywords": ["moon"]},
+        {"name": "motion", "keywords": ["move"]},
+        {"name": "help-circle-outline", "keywords": ["question"]},
+    ]))
+    return mdilib.MdiIcons(root)
+
+
+def test_mdi_name_normalisation():
+    assert mdilib.normalize_name("mdi:Weather-Sunny") == "weather-sunny"
+    assert mdilib.normalize_name("  account ") == "account"
+    for bad in ("", "  ", None, 5, "../etc/passwd", "a b", "mdi:", "-x", "x" * 200, "a/b"):
+        assert mdilib.normalize_name(bad) is None, bad
+
+
+def test_mdi_lookup_search_and_failures(tmp_path):
+    st = _mdi_store(tmp_path)
+    assert st.available and st.path("mdi:account") == SQUARE and st.path("WEATHER-SUNNY") == CIRCLE
+    assert st.path("nope") is None and st.path("../x") is None and st.path(None) is None
+    names = [i["name"] for i in st.search("weather")]
+    assert set(names) == {"weather-sunny", "weather-night"}
+    assert [i["name"] for i in st.search("moon")] == ["weather-night"]                      # keyword hit
+    assert [i["name"] for i in st.search("weather sun")] == ["weather-sunny"]               # every word must match
+    assert st.search("") == [] and st.search("zzzz") == []
+    assert st.search("mdi:account")[0]["path"] == SQUARE
+    assert [i["name"] for i in st.search("weather-sunny")][0] == "weather-sunny"            # exact name ranks first
+
+
+def test_mdi_survives_a_chunk_layout_it_does_not_expect(tmp_path):
+    st = _mdi_store(tmp_path)
+    assert st.path("zebra") == SQUARE_HOLE        # alphabetically it lives in the "m..." chunk, but is in the first
+    missing = mdilib.MdiIcons(tmp_path / "does-not-exist")
+    assert not missing.available and missing.path("account") is None and missing.search("a") == []
+    assert not mdilib.MdiIcons(None).available
+    (tmp_path / "broken").mkdir()
+    (tmp_path / "broken" / "iconMetadata.json").write_text("{not json")
+    assert not mdilib.MdiIcons(tmp_path / "broken").available
+
+
+def _icon_frame(**kw):
+    layer = {"type": "icon", "icon": "mdi:weather-sunny", "size": 24, "x": 2, "y": 3, "color": "#00ff00", **kw}
+    return model.normalize_frame({"layers": [layer]}, W, H)
+
+
+def test_normalize_icon_layer():
+    lay = model.normalize_frame({"layers": [{"type": "icon", "icon": "mdi:x" * 100, "size": 9999, "color": "nope",
+                                             "x": "5", "y": -2}]}, W, H)["layers"][0]
+    assert lay["type"] == "icon" and lay["size"] == 256 and lay["color"] == "#ffffff"
+    assert lay["x"] == 5 and lay["y"] == -2 and lay["antialias"] is True and len(lay["icon"]) <= 300
+    assert model.normalize_frame({"layers": [{"type": "icon", "size": 1}]}, W, H)["layers"][0]["size"] == 6
+    assert model.normalize_frame({"layers": [{"type": "icon"}]}, W, H)["layers"][0]["fallback"] == "mdi:help-circle-outline"
+
+
+def test_icon_layer_renders_colour_box_and_crisp(reg, tmp_path):
+    st = _mdi_store(tmp_path)
+    img, boxes = renderer.render_frame(_icon_frame(antialias=False), {}, reg, SIZE, None, None, None, st)
+    assert list(boxes.values()) == [[2, 3, 24, 24]]
+    assert set(img.get_flattened_data()) == {(0, 0, 0), (0, 255, 0)}                       # crisp: no blended colours
+    soft, _ = renderer.render_frame(_icon_frame(antialias=True), {}, reg, SIZE, None, None, None, st)
+    assert len(set(soft.get_flattened_data())) > 2                                          # rim pixels are blended
+    assert img.getpixel((2 + 12, 3 + 12)) == (0, 255, 0) and img.getpixel((0, 0)) == (0, 0, 0)
+
+
+def test_icon_layer_fallback_missing_and_template(reg, tmp_path):
+    st = _mdi_store(tmp_path)
+    frame = _icon_frame(icon="mdi:does-not-exist", fallback="mdi:account")
+    lid = frame["layers"][0]["id"]
+    warn, used = {}, {}
+    img, boxes = renderer.render_frame(frame, {}, reg, SIZE, None, warn, used, st)
+    assert "fallback" in warn[lid] and used[lid] == "mdi:account" and boxes
+    warn, used = {}, {}
+    img, boxes = renderer.render_frame(_icon_frame(icon="mdi:nope", fallback="mdi:nope-too"), {}, reg, SIZE, None, warn, used, st)
+    assert "left out" in list(warn.values())[0] and not boxes and not used
+    assert set(img.get_flattened_data()) == {(0, 0, 0)}
+    frame = _icon_frame(icon="{{ x }}")                                                       # resolved text wins
+    img, _ = renderer.render_frame(frame, {frame["layers"][0]["id"]: "weather-night"}, reg, SIZE, None, None, None, st)
+    assert (0, 255, 0) in set(img.get_flattened_data())
+    img, boxes = renderer.render_frame(_icon_frame(), {}, reg, SIZE)                          # no store: nothing, no crash
+    assert not boxes
+    warn = {}
+    renderer.render_frame(_icon_frame(), {}, reg, SIZE, None, warn, None, mdilib.MdiIcons(None))
+    assert "not available" in list(warn.values())[0]
+
+
+def test_every_real_icon_parses_if_ha_data_is_around():
+    real = PKG_DIR.parent.parent / "dev" / "data" / "mdi"
+    if not (real / "iconMetadata.json").exists():
+        pytest.skip("copy hass_frontend/static/mdi to dev/data/mdi to run this check")
+    st = mdilib.MdiIcons(real)
+    st.path("zzz-none")  # forces the full scan
+    assert len(st._everything) > 7000
+    for name, path in st._everything.items():
+        svgpath.parse_path(path)

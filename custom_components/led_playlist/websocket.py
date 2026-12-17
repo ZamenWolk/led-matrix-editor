@@ -58,6 +58,7 @@ def async_register_websocket(hass: HomeAssistant) -> None:
         ws_image_palette,
         ws_image_upload,
         ws_install_weather_icons,
+        ws_icon_search,
     ):
         websocket_api.async_register_command(hass, handler)
 
@@ -105,6 +106,7 @@ async def ws_get(hass: HomeAssistant, connection, msg: dict) -> None:
             "images": await display.async_list_images(),
             "images_dir": str(display.images_dir),
             "weather_roles": display.weather_roles(),
+            "icons_available": await display.async_icons_available(),
         },
     )
 
@@ -370,3 +372,18 @@ async def ws_install_weather_icons(hass: HomeAssistant, connection, msg: dict) -
         return
     added, updated, images = await display.async_install_weather_icons()
     connection.send_result(msg["id"], {"installed": added, "updated": updated, "images": images})
+
+
+@websocket_api.websocket_command(
+    {vol.Required("type"): "led_playlist/icon_search", vol.Required("entry_id"): str, vol.Optional("query", default=""): str}
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_icon_search(hass: HomeAssistant, connection, msg: dict) -> None:
+    """Material Design Icons matching a few words (name or keywords), with their SVG paths for the picker."""
+    if (display := _display(hass, connection, msg)) is None:
+        return
+    connection.send_result(
+        msg["id"],
+        {"available": await display.async_icons_available(), "icons": await display.async_icon_search(msg["query"][:80])},
+    )

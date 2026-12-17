@@ -340,6 +340,40 @@ async def main() -> int:
         await w.call(type="led_playlist/publish", entry_id=entry_id)
         await asyncio.sleep(2)
 
+        # ---- Material Design Icons (from HA's own frontend package)
+        r = await w.call(type="led_playlist/get", entry_id=entry_id)
+        check("Material icons are available (HA frontend package found)", r["success"] and r["result"]["icons_available"] is True, str(r["result"].get("icons_available")))
+        r = await w.call(type="led_playlist/icon_search", entry_id=entry_id, query="weather sunny")
+        names = [i["name"] for i in r["result"]["icons"]] if r["success"] else []
+        check("icon search finds weather-sunny, with its SVG path",
+              "weather-sunny" in names and all(i["path"].startswith("M") for i in r["result"]["icons"]), str(names)[:200])
+        r = await w.call(type="led_playlist/icon_search", entry_id=entry_id, query="../../etc")
+        check("icon search with odd input returns nothing, no error", r["success"] and r["result"]["icons"] == [])
+
+        await set_state("weather.e2e", "sunny")
+        playlist = (await w.call(type="led_playlist/get", entry_id=entry_id))["result"]["playlist"]
+        ic = model.new_icon_layer("mdi:{{ 'weather-' ~ states('weather.e2e') }}")
+        ic.update(size=24, x=100, y=36, color="#00ff00", antialias=False)
+        playlist["frames"][1]["layers"].append(ic)
+        r = await w.call(type="led_playlist/render_frame", entry_id=entry_id, frame=playlist["frames"][1])
+        check("icon template resolves to mdi:weather-sunny, drawn 24x24",
+              r["success"] and r["result"]["resolved"].get(ic["id"]) == "mdi:weather-sunny"
+              and r["result"]["boxes"].get(ic["id"]) == [100, 36, 24, 24], str(r)[:300])
+        t14 = time.time()
+        r = await w.call(type="led_playlist/publish", entry_id=entry_id, playlist=playlist)
+        check("publish with an icon layer, no warnings", r["success"] and not r["result"]["info"]["warnings"], str(r)[:300])
+        got = await wait_for(lambda: (p := dev.playlist(t14)) and p, 15)
+        check("the icon is in the published pixels (green)", bool(got) and green_pixels(got[1][1]["raw565"]) > 40, f"green={got and green_pixels(got[1][1]['raw565'])}")
+        await set_state("weather.e2e", "no-such-state")
+        t15 = time.time()
+        r = await w.call(type="led_playlist/publish", entry_id=entry_id, force=True)
+        check("unknown icon falls back (help-circle) with a warning",
+              r["success"] and any("icon" in x and "fallback" in x for x in r["result"]["info"]["warnings"]), str(r["result"]["info"]["warnings"]))
+        await wait_for(lambda: dev.playlist(t15), 15)
+        await set_state("weather.e2e", "sunny")
+        await w.call(type="led_playlist/publish", entry_id=entry_id, force=True)
+        await asyncio.sleep(2)
+
         # ---- multiple playlists per display
         r = await w.call(type="led_playlist/get", entry_id=entry_id)
         pls = r["result"]["playlists"]
