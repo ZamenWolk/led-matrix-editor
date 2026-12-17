@@ -198,6 +198,53 @@ def test_text_crisp_has_no_antialias_colors(reg):
     assert len(boxes) == 1
 
 
+class _OvershootFont:
+    """Proxy for a real font whose glyph boxes poke exactly `over` px above the ascender and below the descender.
+
+    Mimics pixel fonts (e.g. Press Start 2P) rendered at sizes off their native grid.
+    """
+
+    def __init__(self, font, over):
+        self._font, self._over = font, over
+
+    def __getattr__(self, name):
+        return getattr(self._font, name)
+
+    def getbbox(self, text, *args, **kw):
+        left, _, right, _ = self._font.getbbox(text, *args, **kw)
+        ascent, descent = self._font.getmetrics()
+        return left, -self._over, right, ascent + descent + self._over
+
+
+class _OvershootFonts:
+    def __init__(self, base, over):
+        self._base, self._over = base, over
+
+    def load(self, font_id, size):
+        return _OvershootFont(self._base.load(font_id, size), self._over)
+
+
+def test_text_box_contains_glyph_overshoot(reg):
+    frame = _text_frame(text="8.6C", size=12, y=20, antialias=False)
+    layer = frame["layers"][0]
+    _, plain = renderer.render_text_layer(layer, "8.6C", reg, SIZE)
+    canvas, box = renderer.render_text_layer(layer, "8.6C", _OvershootFonts(reg, 2), SIZE)
+    assert box[3] == plain[3] + 4  # 2 px of padding above and below
+    top = min(y for y in range(H) for x in range(W) if canvas.getpixel((x, y))[3])
+    assert top == layer["y"] + 2  # drawing was pushed down by the overshoot, so ink stays in the box
+
+
+def test_text_without_overshoot_is_unchanged(reg):
+    frame = _text_frame(text="Hi", size=16, y=10)
+    layer = frame["layers"][0]
+    _, box = renderer.render_text_layer(layer, "Hi", reg, SIZE)
+    font = reg.load(layer["font"], layer["size"])
+    ascent, descent = font.getmetrics()
+    top, bottom = font.getbbox("Hi", anchor="la")[1::2]
+    if top >= 0 and bottom <= ascent + descent:
+        assert box[3] == ascent + descent
+
+
 def test_text_antialias_blends(reg):
     img, _ = renderer.render_frame(_text_frame(antialias=True, size=20), {}, reg, SIZE)
     assert len(set(img.get_flattened_data())) > 2

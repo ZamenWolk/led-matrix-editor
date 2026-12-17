@@ -69,7 +69,14 @@ def render_text_layer(
     line_h = max(1, ascent + descent + layer["line_spacing"])
     box_w = layer["w"]
     lines = _wrap(font, text, box_w if layer["wrap"] else None)
-    total_h = line_h * len(lines)
+    # Some fonts (pixel fonts at sizes off their native grid) draw glyphs a pixel or two outside the
+    # ascent/descent line box. Pad the layout by that overshoot so the ink stays inside the box.
+    pad_top = pad_bottom = 0
+    for line in (ln for ln in lines if ln):
+        _, top, _, bottom = font.getbbox(line, anchor="la")
+        pad_top = max(pad_top, -top)
+        pad_bottom = max(pad_bottom, bottom - (ascent + descent))
+    total_h = pad_top + line_h * len(lines) + pad_bottom
     box_h = layer["h"] or total_h
     canvas = Image.new("RGBA", size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(canvas)
@@ -81,6 +88,7 @@ def render_text_layer(
         y = layer["y"] + box_h - total_h
     else:
         y = layer["y"]
+    y += pad_top
     for line in lines:
         if line:
             width = font.getlength(line)
