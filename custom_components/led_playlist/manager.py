@@ -600,10 +600,10 @@ class LedDisplay:
         await self.hass.async_add_executor_job(self.images.save_upload, name, data)
         return await self.async_list_images()
 
-    async def async_install_weather_icons(self) -> tuple[int, list[dict]]:
+    async def async_install_weather_icons(self) -> tuple[int, int, list[dict]]:
         source = Path(__file__).parent / "icons" / "weather"
-        added = await self.hass.async_add_executor_job(self.images.install_folder, source, "weather")
-        return added, await self.async_list_images()
+        added, updated = await self.hass.async_add_executor_job(self.images.install_folder, source, "weather")
+        return added, updated, await self.async_list_images()
 
     @staticmethod
     def weather_roles() -> dict[str, str]:

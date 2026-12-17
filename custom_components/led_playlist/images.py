@@ -6,6 +6,7 @@ path, which may come out of a Home Assistant template, so every lookup is confin
 
 from __future__ import annotations
 
+import hashlib
 import io
 import logging
 import re
@@ -35,6 +36,28 @@ WEATHER_ROLES = {
     "wind": "#50c8c8",
     "alert": "#ff3c3c",
 }
+
+
+# SHA-256 of the first version of the bundled weather icons (before they were redrawn). A file in the
+# user's images folder that still matches one of these is an untouched copy, so it can be upgraded.
+SUPERSEDED_BUNDLED_ICONS = frozenset({
+    "2bc8e5c4da94de7a9a8e2fa53191cd5f91f14ddac8c6bbcdefad58c6b9ce6e4f",
+    "50b347c54a6020445e3cacad51149cb6fd8b6220546af27707346ca6f0451950",
+    "dde8550a6ba7cb039fd8b7ea9e7377a31d220c2c018a8a802b6947d374798900",
+    "e9b814c7827911a2f656adcf2936be89f3aab9825de2a5fa58ea5ee9a12801ee",
+    "48de66bd5ca5975bb6555fdc1577320b974ff526921aceadc8ed0fa0b746437b",
+    "5eef6698819385e3126033f73d493037ebe3f77fc2d8d6379989978533141bbc",
+    "8cd3b367fd2b11305183d423d8e6c495b6ec1defa935648be2740ac3b0fa6de7",
+    "3742f2563a2f4315ac886e509ada0c2dfd154484b18d397eb86dadd5799c711d",
+    "d4f6b5e7a413679025b529ee426722c631d72d61eb9ac52ece2e994eaff34a56",
+    "2fba1c6763dca568a7d1d6d9fa25d91d61a5e7859901c0e5db97be57da7b494f",
+    "768c91e276f98351adffad15f9b2aeb11d1e6bb8071e4b7960dbddbf824567e9",
+    "4e085b53341dec5e9a869a1ca9f63558df3c7fae174b7d77bedac7f307136da4",
+    "aa7ebe38aa5c0cf2b597795825d2155def2d5781eed0600fda70ccb0c8a03b0f",
+    "1cb8edbcfa72525434ed6fdd29149fb014ed7e52044f8640a8c22fd9d790475c",
+    "be36973d8042d651b57452b43b95839804cfccc64cc05e1212b257bef5b34b29",
+    "bfc5bd3370d2206e790452e3bb4b4f1c905b7409d2d6435d26c6956d5ebc315a",
+})
 
 
 def hex_to_rgb(value: str) -> tuple[int, int, int]:
@@ -202,14 +225,24 @@ class ImageStore:
         target.write_bytes(data)
         return target.relative_to(root).as_posix()
 
-    def install_folder(self, source: Path, subdir: str) -> int:
-        """Copy bundled PNGs into ``root/subdir`` without overwriting files you may have edited."""
+    def install_folder(self, source: Path, subdir: str) -> tuple[int, int]:
+        """Copy bundled PNGs into ``root/subdir``. Returns (added, updated).
+
+        Files you may have edited are never overwritten: an existing file is only replaced when it is
+        byte-identical to an older bundled version (see SUPERSEDED_BUNDLED_ICONS).
+        """
         dest = self.root / subdir
         dest.mkdir(parents=True, exist_ok=True)
-        added = 0
+        added = updated = 0
         for src in sorted(source.glob("*.png")):
             target = dest / src.name
             if not target.exists():
                 shutil.copyfile(src, target)
                 added += 1
-        return added
+            elif (
+                hashlib.sha256(target.read_bytes()).hexdigest() in SUPERSEDED_BUNDLED_ICONS
+                and target.read_bytes() != src.read_bytes()
+            ):
+                shutil.copyfile(src, target)
+                updated += 1
+        return added, updated
