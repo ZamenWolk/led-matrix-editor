@@ -1042,7 +1042,7 @@ class LedPlaylistPanel extends HTMLElement {
         <div class="sec"><h4>Add from Google Fonts</h4>
           <div class="row">
             <label style="flex:3">Family<input type="text" id="gfFam" list="gfList" placeholder="Press Start 2P"></label>
-            <label>Weight<select id="gfW">${[100, 200, 300, 400, 500, 600, 700, 800, 900].map((w) => `<option ${w === 400 ? "selected" : ""}>${w}</option>`).join("")}</select></label>
+            <label>Weight<select id="gfW">${[[100, "Thin"], [200, "Extra Light"], [300, "Light"], [400, "Regular"], [500, "Medium"], [600, "Semi Bold"], [700, "Bold"], [800, "Extra Bold"], [900, "Black"]].map(([w, n]) => `<option value="${w}" ${w === 400 ? "selected" : ""}>${w} (${n})</option>`).join("")}</select></label>
             <label class="inline"><input type="checkbox" id="gfI"> Italic</label>
           </div>
           <datalist id="gfList">${["Press Start 2P", "Silkscreen", "VT323", "Pixelify Sans", "Tiny5", "Jersey 10", "DotGothic16", "Roboto", "Roboto Mono", "Open Sans", "Inter", "Oswald", "Orbitron"].map((f) => `<option value="${f}">`).join("")}</datalist>
