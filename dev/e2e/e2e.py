@@ -409,6 +409,46 @@ async def main() -> int:
         r = await w.call(type="led_playlist/get", entry_id=entry_id)
         check("Default is on the display again", r["result"]["status"]["playlist_name"] == "Default" and [p["name"] for p in r["result"]["playlists"] if p["active"]] == ["Default"])
 
+        # ---- select entity: the playlist on the display
+        async def sel_state():
+            async with http.get(f"{HA}/api/states", headers=hdr) as sr:
+                allst = await sr.json()
+            return next((x for x in allst if x["entity_id"].startswith("select.") and x["attributes"].get("options") and "Default" in x["attributes"]["options"]), None)
+
+        st = await sel_state()
+        check("select entity exists with the playlist names as options",
+              st is not None and st["attributes"]["options"] == ["Default", "Night"], str(st)[:300])
+        sel_id = st["entity_id"] if st else "select.missing"
+        check("select state is the playlist on the display", st is not None and st["state"] == "Default", str(st and st["state"]))
+        check("select exposes version / in_sync attributes", st is not None and st["attributes"].get("version") and "in_sync" in st["attributes"])
+
+        t12 = time.time()
+        async with http.post(f"{HA}/api/services/select/select_option", headers=hdr, json={"entity_id": sel_id, "option": "Night"}) as sr:
+            check("select_option accepted", sr.status == 200, str(sr.status))
+        got = await wait_for(lambda: (p := dev.playlist(t12)) and p, 15)
+        check("choosing a playlist publishes it to the device", bool(got) and len(got[1]) == 1)
+        await asyncio.sleep(0.5)
+        st = await sel_state()
+        check("select state follows to Night", st is not None and st["state"] == "Night", str(st and st["state"]))
+        async with http.post(f"{HA}/api/services/select/select_option", headers=hdr, json={"entity_id": sel_id, "option": "Nope"}) as sr:
+            check("choosing a playlist that does not exist is rejected", sr.status >= 400, str(sr.status))
+
+        r = await w.call(type="led_playlist/get", entry_id=entry_id)
+        night_id2 = next(p["id"] for p in r["result"]["playlists"] if p["name"] == "Night")
+        await w.call(type="led_playlist/playlist_rename", entry_id=entry_id, playlist_id=night_id2, name="Evening")
+        await asyncio.sleep(0.5)
+        st = await sel_state()
+        check("renaming updates the options and the state", st is not None and st["attributes"]["options"] == ["Default", "Evening"] and st["state"] == "Evening", str(st and (st["state"], st["attributes"]["options"])))
+        await w.call(type="led_playlist/playlist_rename", entry_id=entry_id, playlist_id=night_id2, name="Night")
+
+        t13 = time.time()
+        async with http.post(f"{HA}/api/services/select/select_option", headers=hdr, json={"entity_id": sel_id, "option": "Default"}) as sr:
+            pass
+        await wait_for(lambda: dev.playlist(t13), 15)
+        await asyncio.sleep(0.5)
+        st = await sel_state()
+        check("back on Default", st is not None and st["state"] == "Default", str(st and st["state"]))
+
         # ---- out of sync -> resend of the FROZEN frames (not a re-render)
         last = (await w.call(type="led_playlist/get", entry_id=entry_id))["result"]["status"]["version"]
         await set_state("sensor.e2e_temp", "5.55")  # would change what a re-render produces
@@ -455,6 +495,11 @@ async def main() -> int:
         if w:
             r = await w.call(type="led_playlist/get", entry_id=entry_id)
             check("published version persisted across restart", r["result"]["status"]["version"] == last, str(r["result"]["status"]))
+            async with http.get(f"{HA}/api/states", headers=hdr) as sr:
+                allst = await sr.json()
+            sel = next((x for x in allst if x["entity_id"].startswith("select.") and "Default" in x["attributes"].get("options", [])), None)
+            check("select entity restored after restart (state = playlist on display)",
+                  sel is not None and sel["state"] == "Default" and sel["attributes"]["options"] == ["Default", "Night"], str(sel and (sel["state"], sel["attributes"].get("options"))))
             check("playlist library persisted across restart (Default on display, Night saved)",
                   [(p["name"], p["active"]) for p in r["result"]["playlists"]] == [("Default", True), ("Night", False)]
                   and r["result"]["status"]["playlist_name"] == "Default", str(r["result"]["playlists"]))
