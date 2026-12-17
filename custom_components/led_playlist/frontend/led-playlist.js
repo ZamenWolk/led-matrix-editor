@@ -1134,7 +1134,7 @@ class LedPlaylistPanel extends HTMLElement {
           <label style="flex:2">Save as<input type="text" id="imgName" placeholder="icons/logo.png"></label><button class="primary" id="imgUp">Upload</button></div>
           <div class="hint">Small images (up to 512x512, 1 MB). PNG with flat colours and no anti-aliasing recolours best.</div></div>
         <div class="sec"><h4>Starter weather icons</h4>
-          <div class="hint">16x16 icons named after Home Assistant weather states, drawn in role colours (sun, cloud, rain, snow, bolt, moon, wind, alert) so each part can be recoloured. Existing files are not overwritten.</div>
+          <div class="hint">16x16 icons named after Home Assistant weather states, drawn in role colours (sun, cloud, rain, snow, bolt, moon, wind, alert) so each part can be recoloured. Files you edited are never overwritten; untouched copies of older versions are upgraded.</div>
           <div class="row"><button id="imgWeather">Install into weather/</button></div>
           <div class="hint">Use it as: <code>weather/{{ states('weather.home') }}.png</code> with fallback <code>weather/unknown.png</code></div></div>
         <div class="sec"><h4>Your own files</h4><div class="hint">Or copy files into <code>${esc(this.imagesDir)}</code> (sub-folders allowed), then rescan.</div>
@@ -1146,7 +1146,7 @@ class LedPlaylistPanel extends HTMLElement {
       const refresh = (r, m) => { this.images = r.images; this._renderLayerProps(); render(m); };
       dlg.querySelector("#iClose").onclick = () => dlg.close();
       dlg.querySelector("#imgRescan").onclick = async () => { try { refresh(await this._ws("images", { entry_id: this.entryId }), "Rescanned"); } catch (e) { render(errText(e), true); } };
-      dlg.querySelector("#imgWeather").onclick = async () => { try { const r = await this._ws("install_weather_icons", { entry_id: this.entryId }); refresh(r, `Installed ${r.installed} new icon(s)`); } catch (e) { render(errText(e), true); } };
+      dlg.querySelector("#imgWeather").onclick = async () => { try { const r = await this._ws("install_weather_icons", { entry_id: this.entryId }); refresh(r, `Installed ${r.installed} new, updated ${r.updated} icon(s)`); } catch (e) { render(errText(e), true); } };
       dlg.querySelector("#imgFile").onchange = (e) => { const f = e.target.files[0]; if (f && !dlg.querySelector("#imgName").value) dlg.querySelector("#imgName").value = f.name; };
       dlg.querySelector("#imgUp").onclick = async () => {
         const f = dlg.querySelector("#imgFile").files[0];

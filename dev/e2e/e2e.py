@@ -280,7 +280,7 @@ async def main() -> int:
 
         # ---- image layers: weather icons, templated path, recolor, frozen at publish
         r = await w.call(type="led_playlist/install_weather_icons", entry_id=entry_id)
-        check("starter weather icons installed", r["success"] and r["result"]["installed"] == 16, str(r)[:200])
+        check("starter weather icons installed", r["success"] and r["result"]["installed"] == 16 and r["result"]["updated"] == 0, str(r)[:200])
         r = await w.call(type="led_playlist/images", entry_id=entry_id)
         check("images listed (16, 16x16)", r["success"] and len(r["result"]["images"]) == 16 and all(i["w"] == 16 for i in r["result"]["images"]))
         r = await w.call(type="led_playlist/image_palette", entry_id=entry_id, path="weather/rainy.png")

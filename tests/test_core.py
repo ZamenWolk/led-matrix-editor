@@ -400,11 +400,33 @@ def test_save_upload_validation(tmp_path):
 
 def test_install_folder_never_overwrites(tmp_path):
     st = _store(tmp_path)
-    assert st.install_folder(PKG_DIR / "icons" / "weather", "weather") == 16
+    src = PKG_DIR / "icons" / "weather"
+    assert st.install_folder(src, "weather") == (16, 0)
     custom = _png_bytes(Image.new("RGBA", (16, 16), (1, 1, 1, 255)))
     (st.root / "weather" / "sunny.png").write_bytes(custom)
-    assert st.install_folder(PKG_DIR / "icons" / "weather", "weather") == 0
+    assert st.install_folder(src, "weather") == (0, 0)
     assert (st.root / "weather" / "sunny.png").read_bytes() == custom
+
+
+def test_install_upgrades_only_untouched_old_bundled_icons(tmp_path, monkeypatch):
+    st = _store(tmp_path)
+    src = PKG_DIR / "icons" / "weather"
+    st.install_folder(src, "weather")
+    old = _png_bytes(Image.new("RGBA", (16, 16), (9, 9, 9, 255)))
+    import hashlib
+    monkeypatch.setattr(imglib, "SUPERSEDED_BUNDLED_ICONS", frozenset({hashlib.sha256(old).hexdigest()}))
+    (st.root / "weather" / "rainy.png").write_bytes(old)                                             # untouched old copy
+    (st.root / "weather" / "sunny.png").write_bytes(_png_bytes(Image.new("RGBA", (16, 16), (1, 1, 1, 255))))  # user edit
+    assert st.install_folder(src, "weather") == (0, 1)
+    assert (st.root / "weather" / "rainy.png").read_bytes() == (src / "rainy.png").read_bytes()
+    assert (st.root / "weather" / "sunny.png").read_bytes() != (src / "sunny.png").read_bytes()
+    assert st.install_folder(src, "weather") == (0, 0)
+
+
+def test_superseded_hashes_are_not_the_current_icons():
+    import hashlib
+    current = {hashlib.sha256(f.read_bytes()).hexdigest() for f in (PKG_DIR / "icons" / "weather").glob("*.png")}
+    assert len(imglib.SUPERSEDED_BUNDLED_ICONS) == 16 and not (current & imglib.SUPERSEDED_BUNDLED_ICONS)
 
 
 def test_bundled_weather_icons_use_role_colours_only():

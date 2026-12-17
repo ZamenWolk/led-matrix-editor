@@ -192,8 +192,8 @@ async def handle_ws(request):
             images.save_upload(msg["name"], base64.b64decode(msg["data"]))
             res = {"images": images.list()}
         elif t == "install_weather_icons":
-            n = images.install_folder(PKG_DIR / "icons" / "weather", "weather")
-            res = {"installed": n, "images": images.list()}
+            n, u = images.install_folder(PKG_DIR / "icons" / "weather", "weather")
+            res = {"installed": n, "updated": u, "images": images.list()}
         elif t == "font_google":
             import aiohttp
             async with aiohttp.ClientSession() as s:

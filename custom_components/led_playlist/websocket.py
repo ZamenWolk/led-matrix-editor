@@ -368,5 +368,5 @@ async def ws_image_upload(hass: HomeAssistant, connection, msg: dict) -> None:
 async def ws_install_weather_icons(hass: HomeAssistant, connection, msg: dict) -> None:
     if (display := _display(hass, connection, msg)) is None:
         return
-    added, images = await display.async_install_weather_icons()
-    connection.send_result(msg["id"], {"installed": added, "images": images})
+    added, updated, images = await display.async_install_weather_icons()
+    connection.send_result(msg["id"], {"installed": added, "updated": updated, "images": images})

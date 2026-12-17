@@ -138,7 +138,8 @@ snow, bolt, moon, wind, alert), so "Show weather roles" gives one colour picker 
 
 with fallback `weather/unknown.png`. The path is a template like text: it is evaluated and frozen when you publish.
 Unknown states use the fallback and produce a warning. You can replace any icon (existing files are never
-overwritten by the installer) or add your own with the same naming.
+overwritten by the installer, except untouched copies of an older bundled version, which are upgraded) or add your own
+with the same naming. The icons are drawn as pixel grids in `tools/make_weather_icons.py`.
 
 Safety: paths are confined to the images folder (no `..`, absolute paths, or symlink escapes), uploads are limited to
 1 MB and 512x512, and an image that is missing or unreadable never blocks a publish.
