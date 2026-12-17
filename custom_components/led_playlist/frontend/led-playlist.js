@@ -1,0 +1,1048 @@
+/* LED Playlist: editor panel (<led-playlist-panel>) + Lovelace card (<led-playlist-card>).
+ * Vanilla web components, no build step. Talks to the integration over the HA websocket
+ * (hass.connection.sendMessagePromise), so it inherits HA auth. */
+
+const WS = "led_playlist/";
+const SCALE = 8; // internal canvas pixels per LED
+const uid = () => Math.random().toString(36).slice(2, 14);
+const esc = (s) =>
+  String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const hex2rgb = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
+const rgb2hex = (r, g, b) => "#" + [r, g, b].map((v) => v.toString(16).padStart(2, "0")).join("");
+const loadImage = (src) =>
+  new Promise((res, rej) => {
+    const im = new Image();
+    im.onload = () => res(im);
+    im.onerror = () => rej(new Error("image decode failed"));
+    im.src = src;
+  });
+const errText = (e) => (e && (e.message || e.error?.message || e.code)) || String(e);
+
+/** Paint `src` (a w*h canvas) onto `canvas`, as plain pixels or as round LEDs. */
+function paintDisplay(canvas, src, w, h, { led = true, grid = false, scale = SCALE } = {}) {
+  const S = scale;
+  if (canvas.width !== w * S) canvas.width = w * S;
+  if (canvas.height !== h * S) canvas.height = h * S;
+  const ctx = canvas.getContext("2d");
+  if (!led) {
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(src, 0, 0, w * S, h * S);
+    if (grid) {
+      ctx.strokeStyle = "rgba(128,128,128,.35)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (let x = 1; x < w; x++) { ctx.moveTo(x * S + 0.5, 0); ctx.lineTo(x * S + 0.5, h * S); }
+      for (let y = 1; y < h; y++) { ctx.moveTo(0, y * S + 0.5); ctx.lineTo(w * S, y * S + 0.5); }
+      ctx.stroke();
+    }
+    return;
+  }
+  ctx.fillStyle = "#000";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  const d = src.getContext("2d").getImageData(0, 0, w, h).data;
+  const r = S * 0.43;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      const off = d[i] + d[i + 1] + d[i + 2] < 12;
+      ctx.fillStyle = off ? "#141414" : `rgb(${d[i]},${d[i + 1]},${d[i + 2]})`;
+      ctx.beginPath();
+      ctx.arc((x + 0.5) * S, (y + 0.5) * S, r, 0, 6.2832);
+      ctx.fill();
+    }
+  }
+}
+
+const SHARED_CSS = `
+  :host { display:block; color:var(--primary-text-color); font-family:var(--paper-font-body1_-_font-family, Roboto, sans-serif); }
+  * { box-sizing:border-box; }
+  button, select, input, textarea { font:inherit; color:inherit; }
+  button { background:var(--secondary-background-color, #eee); border:1px solid var(--divider-color,#ccc); border-radius:6px; padding:5px 10px; cursor:pointer; }
+  button:hover { border-color:var(--primary-color); }
+  button:disabled { opacity:.45; cursor:default; }
+  button.primary { background:var(--primary-color); color:var(--text-primary-color,#fff); border-color:var(--primary-color); }
+  button.active { background:var(--primary-color); color:var(--text-primary-color,#fff); border-color:var(--primary-color); }
+  input[type=text], input[type=number], select, textarea { background:var(--card-background-color,#fff); border:1px solid var(--divider-color,#ccc); border-radius:6px; padding:5px 7px; min-width:0; }
+  canvas { image-rendering:pixelated; }
+`;
+
+/* ============================================================== Panel */
+class LedPlaylistPanel extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    this._hass = null;
+    this._narrow = false;
+    this.entries = [];
+    this.entryId = null;
+    this.w = 128;
+    this.h = 64;
+    this.playlist = { frames: [] };
+    this.frameIdx = 0;
+    this.layerId = null;
+    this.tool = "pencil";
+    this.color = "#ffffff";
+    this.recent = [];
+    this.brush = 1;
+    this.led = true;
+    this.grid = false;
+    this.fillAll = false;
+    this.zoom = "fit";
+    this.fonts = [];
+    this.fontsDir = "";
+    this.thumbs = {};
+    this.boxes = {};
+    this.errors = {};
+    this.resolved = {};
+    this.pix = new Map(); // layer id -> canvas (working copy of pixel layers)
+    this.dirtyPix = new Set();
+    this.undoStack = [];
+    this.redoStack = [];
+    this._lastKey = null;
+    this._lastT = 0;
+    this._seq = 0;
+    this.dirty = false;
+    this.comp = document.createElement("canvas");
+    this._built = false;
+  }
+
+  set hass(h) {
+    const first = !this._hass;
+    this._hass = h;
+    if (this._menu) this._menu.hass = h;
+    if (first) this._init();
+  }
+  set narrow(v) { this._narrow = v; if (this._menu) this._menu.narrow = v; }
+  set route(_) {}
+  set panel(_) {}
+
+  get frame() { return this.playlist.frames[this.frameIdx]; }
+  get layer() { return this.frame?.layers.find((l) => l.id === this.layerId) || null; }
+  $(id) { return this.shadowRoot.getElementById(id); }
+
+  _ws(type, payload = {}) {
+    return this._hass.connection.sendMessagePromise({ type: WS + type, ...payload });
+  }
+
+  /* ----------------------------------------------------------- bootstrap */
+  async _init() {
+    this._build();
+    try {
+      this.entries = await this._ws("list");
+    } catch (e) {
+      this._status("Cannot reach the LED Playlist integration: " + errText(e), "err");
+      return;
+    }
+    const sel = this.$("display");
+    sel.innerHTML = this.entries.map((e) => `<option value="${esc(e.entry_id)}">${esc(e.title)} (${e.width}x${e.height})</option>`).join("");
+    if (!this.entries.length) {
+      this.$("stage").innerHTML = `<p style="padding:24px">No display configured yet. Add one under <b>Settings, Devices &amp; services, Add integration, LED Playlist</b>.</p>`;
+      return;
+    }
+    const saved = localStorage.getItem("led_playlist_entry");
+    const id = this.entries.some((e) => e.entry_id === saved) ? saved : this.entries[0].entry_id;
+    sel.value = id;
+    await this._loadEntry(id);
+  }
+
+  async _loadEntry(id) {
+    this.entryId = id;
+    localStorage.setItem("led_playlist_entry", id);
+    const res = await this._ws("get", { entry_id: id });
+    this.w = res.width;
+    this.h = res.height;
+    this.comp.width = this.w;
+    this.comp.height = this.h;
+    this.playlist = res.playlist;
+    this.fonts = res.fonts;
+    this.fontsDir = res.fonts_dir;
+    this.frameIdx = 0;
+    this.layerId = null;
+    this.pix.clear();
+    this.dirtyPix.clear();
+    this.undoStack = [];
+    this.redoStack = [];
+    this.thumbs = {};
+    this._setDirty(false);
+    this._showStatus(res.status);
+    await this._selectFrame(0);
+    this._ensureThumbs();
+  }
+
+  /* --------------------------------------------------------------- DOM */
+  _build() {
+    if (this._built) return;
+    this._built = true;
+    this.shadowRoot.innerHTML = `
+    <style>
+      ${SHARED_CSS}
+      :host { height:100%; background:var(--primary-background-color); }
+      .app { display:flex; flex-direction:column; height:100vh; max-height:100%; }
+      header { display:flex; align-items:center; gap:8px; padding:6px 12px; background:var(--app-header-background-color, var(--card-background-color)); border-bottom:1px solid var(--divider-color); flex-wrap:wrap; }
+      header .title { font-size:20px; font-weight:500; margin-right:8px; }
+      .grow { flex:1; }
+      #status { font-size:13px; color:var(--secondary-text-color); max-width:34vw; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+      #status.err { color:var(--error-color,#c00); } #status.ok { color:var(--success-color,#2a8f2a); }
+      main { flex:1; display:grid; grid-template-columns:178px minmax(0,1fr) 330px; min-height:0; }
+      aside { overflow:auto; padding:8px; }
+      #framesCol { border-right:1px solid var(--divider-color); display:flex; flex-direction:column; gap:6px; }
+      #props { border-left:1px solid var(--divider-color); }
+      .frame { border:2px solid transparent; border-radius:8px; padding:4px; cursor:pointer; background:var(--card-background-color); }
+      .frame.sel { border-color:var(--primary-color); }
+      .frame.dragover { border-top-color:var(--accent-color,#f60); }
+      .frame img { width:100%; display:block; border-radius:4px; background:#000; aspect-ratio:2/1; image-rendering:pixelated; }
+      .frame .cap { font-size:12px; color:var(--secondary-text-color); display:flex; justify-content:space-between; padding:2px 2px 0; }
+      #stage { overflow:auto; padding:10px 14px; display:flex; flex-direction:column; gap:8px; align-items:flex-start; }
+      .toolbar { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
+      .toolbar .sep { width:1px; align-self:stretch; background:var(--divider-color); margin:0 4px; }
+      #cv { background:#000; border-radius:6px; box-shadow:0 1px 6px rgba(0,0,0,.4); touch-action:none; cursor:crosshair; max-width:100%; }
+      .swatches { display:flex; flex-wrap:wrap; gap:3px; max-width:340px; }
+      .sw { width:18px; height:18px; border:1px solid var(--divider-color); border-radius:3px; cursor:pointer; padding:0; }
+      input[type=color] { width:36px; height:30px; padding:1px; border:1px solid var(--divider-color); border-radius:6px; background:none; }
+      .sec { border-bottom:1px solid var(--divider-color); padding:8px 0 10px; display:flex; flex-direction:column; gap:7px; }
+      .sec h4 { margin:0; font-size:13px; text-transform:uppercase; letter-spacing:.05em; color:var(--secondary-text-color); font-weight:500; }
+      .row { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
+      .row label { font-size:12px; color:var(--secondary-text-color); display:flex; flex-direction:column; gap:2px; flex:1; min-width:60px; }
+      .row label.inline { flex-direction:row; align-items:center; gap:5px; flex:0 0 auto; }
+      .row input[type=number] { width:100%; }
+      textarea { width:100%; min-height:70px; font-family:monospace; font-size:13px; resize:vertical; }
+      .layer { display:flex; align-items:center; gap:4px; padding:3px 5px; border:1px solid var(--divider-color); border-radius:6px; cursor:pointer; background:var(--card-background-color); }
+      .layer.sel { border-color:var(--primary-color); box-shadow:inset 0 0 0 1px var(--primary-color); }
+      .layer .nm { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:13px; }
+      .layer.hidden .nm { opacity:.45; text-decoration:line-through; }
+      .layer button { padding:1px 6px; font-size:12px; }
+      .hint { font-size:12px; color:var(--secondary-text-color); }
+      #tplout { font-family:monospace; font-size:12px; padding:5px 7px; border-radius:6px; background:var(--secondary-background-color); white-space:pre-wrap; word-break:break-word; }
+      #tplout.err { color:var(--error-color,#c00); }
+      .chips { display:flex; flex-wrap:wrap; gap:4px; } .chips button { font-size:11px; padding:2px 6px; font-family:monospace; }
+      dialog { border:1px solid var(--divider-color); border-radius:12px; background:var(--card-background-color); color:var(--primary-text-color); width:min(560px,92vw); }
+      dialog::backdrop { background:rgba(0,0,0,.45); }
+      table { width:100%; border-collapse:collapse; font-size:13px; } td, th { text-align:left; padding:3px 6px; border-bottom:1px solid var(--divider-color); }
+      @media (max-width:900px) { main { grid-template-columns:1fr; grid-auto-rows:auto; overflow:auto; } #framesCol, #props { border:0; } .frames-list { flex-direction:row !important; } .frame { min-width:130px; } }
+    </style>
+    <div class="app">
+      <header>
+        <ha-menu-button></ha-menu-button>
+        <div class="title">LED Playlist</div>
+        <select id="display"></select>
+        <span class="grow"></span>
+        <span id="status"></span>
+        <button id="undo" title="Undo (Ctrl+Z)">Undo</button>
+        <button id="redo" title="Redo (Ctrl+Y)">Redo</button>
+        <button id="save">Save</button>
+        <button id="publish" class="primary" title="Save, render and send to the display over MQTT">Save &amp; publish</button>
+      </header>
+      <main>
+        <aside id="framesCol">
+          <div id="frames" class="frames-list" style="display:flex;flex-direction:column;gap:6px"></div>
+          <div class="row">
+            <button id="addFrame" title="Add a frame after this one">+ Frame</button>
+            <button id="dupFrame" title="Duplicate frame">Copy</button>
+            <button id="delFrame" title="Delete frame (undo with Ctrl+Z)">Del</button>
+          </div>
+          <div class="row"><button id="frameUp" title="Move earlier">&uarr;</button><button id="frameDown" title="Move later">&darr;</button></div>
+          <div id="loopInfo" class="hint"></div>
+        </aside>
+        <section id="stage">
+          <div class="toolbar" id="tools">
+            <button data-tool="pencil" title="Pencil (P)">Pencil</button>
+            <button data-tool="eraser" title="Eraser (E)">Eraser</button>
+            <button data-tool="fill" title="Fill region (F)">Fill</button>
+            <button data-tool="picker" title="Pick colour (I)">Pick</button>
+            <button data-tool="move" title="Select / move text layers (V, arrows nudge)">Move text</button>
+            <span class="sep"></span>
+            <label class="row" style="gap:4px;flex:0">Brush <select id="brush"><option>1</option><option>2</option><option>3</option><option>4</option></select></label>
+            <input type="color" id="color" value="#ffffff" title="Paint colour">
+            <label class="row" style="gap:4px;flex:0;white-space:nowrap" title="Fill: region = what you see (all layers) instead of the active layer's own pixels"><input type="checkbox" id="fillAll"> fill all layers</label>
+            <span class="sep"></span>
+            <button id="ledToggle" title="Round LED look vs flat pixels">LED look</button>
+            <button id="gridToggle" title="Pixel grid (flat mode)">Grid</button>
+            <select id="zoom" title="Preview size"><option value="fit">Fit</option><option value="512">x4</option><option value="768">x6</option><option value="1024">x8</option><option value="1280">x10</option></select>
+          </div>
+          <div class="swatches" id="swatches"></div>
+          <canvas id="cv"></canvas>
+          <div class="hint" id="coord">&nbsp;</div>
+          <div class="hint">Preview is rendered by the server and quantised to RGB565, exactly what is sent to the panel.</div>
+        </section>
+        <aside id="props">
+          <div class="sec" id="frameProps"></div>
+          <div class="sec"><h4>Layers (top first)</h4><div id="layerList" style="display:flex;flex-direction:column;gap:4px"></div>
+            <div class="row"><button id="addPixels">+ Pixels</button><button id="addText">+ Text</button><button id="fontsBtn">Fonts…</button></div></div>
+          <div class="sec" id="layerProps"></div>
+        </aside>
+      </main>
+      <dialog id="fontDlg"></dialog>
+      <datalist id="ents"></datalist>
+    </div>`;
+    this._menu = this.shadowRoot.querySelector("ha-menu-button");
+    if (this._menu) { this._menu.hass = this._hass; this._menu.narrow = this._narrow; }
+    this._bind();
+  }
+
+  _bind() {
+    const $ = (id) => this.$(id);
+    $("display").addEventListener("change", (e) => this._loadEntry(e.target.value).catch((er) => this._status(errText(er), "err")));
+    $("undo").onclick = () => this._undo();
+    $("redo").onclick = () => this._redo();
+    $("save").onclick = () => this._save();
+    $("publish").onclick = (e) => this._publish(e.shiftKey);
+    $("addFrame").onclick = () => this._addFrame();
+    $("dupFrame").onclick = () => this._dupFrame();
+    $("delFrame").onclick = () => this._delFrame();
+    $("frameUp").onclick = () => this._moveFrame(this.frameIdx, this.frameIdx - 1);
+    $("frameDown").onclick = () => this._moveFrame(this.frameIdx, this.frameIdx + 1);
+    $("addPixels").onclick = () => this._addLayer("pixels");
+    $("addText").onclick = () => this._addLayer("text");
+    $("fontsBtn").onclick = () => this._openFonts();
+    $("tools").addEventListener("click", (e) => { const t = e.target.closest("[data-tool]"); if (t) this._setTool(t.dataset.tool); });
+    $("fillAll").onchange = (e) => (this.fillAll = e.target.checked);
+    $("brush").onchange = (e) => (this.brush = Number(e.target.value));
+    $("color").oninput = (e) => this._setColor(e.target.value, false);
+    $("color").onchange = (e) => this._setColor(e.target.value, true);
+    $("ledToggle").onclick = () => { this.led = !this.led; this._paint(); this._syncToolbar(); };
+    $("gridToggle").onclick = () => { this.grid = !this.grid; if (this.grid) this.led = false; this._paint(); this._syncToolbar(); };
+    $("zoom").onchange = (e) => { this.zoom = e.target.value; this._applyZoom(); };
+    $("swatches").addEventListener("click", (e) => { const s = e.target.closest("[data-c]"); if (s) this._setColor(s.dataset.c, true); });
+    $("frames").addEventListener("click", (e) => { const f = e.target.closest("[data-i]"); if (f) this._selectFrame(Number(f.dataset.i)); });
+    this._bindDrag();
+    this._bindCanvas();
+    this._bindProps();
+    window.addEventListener("keydown", (e) => this._key(e));
+    window.addEventListener("beforeunload", (e) => { if (this.dirty) { e.preventDefault(); e.returnValue = ""; } });
+    this._syncToolbar();
+    this._renderSwatches();
+  }
+
+  /* ------------------------------------------------------------- toolbar */
+  _setTool(t) { this.tool = t; this._syncToolbar(); this._paint(); }
+  _syncToolbar() {
+    this.shadowRoot.querySelectorAll("[data-tool]").forEach((b) => b.classList.toggle("active", b.dataset.tool === this.tool));
+    this.$("ledToggle").classList.toggle("active", this.led);
+    this.$("gridToggle").classList.toggle("active", this.grid);
+    this.$("color").value = this.color;
+    this.$("undo").disabled = !this.undoStack.length;
+    this.$("redo").disabled = !this.redoStack.length;
+    this.$("save").textContent = this.dirty ? "Save *" : "Save";
+    this.$("cv").style.cursor = this.tool === "move" ? "move" : "crosshair";
+  }
+  _setColor(c, remember) {
+    this.color = c.toLowerCase();
+    this.$("color").value = this.color;
+    if (remember && !this.recent.includes(this.color)) {
+      this.recent.unshift(this.color);
+      this.recent = this.recent.slice(0, 14);
+      this._renderSwatches();
+    }
+    if (this.tool === "picker") this._setTool("pencil");
+  }
+  _renderSwatches() {
+    const base = ["#000000", "#ffffff", "#ff0000", "#00ff00", "#0000ff", "#ffff00", "#00ffff", "#ff00ff", "#ff8000", "#808080"];
+    this.$("swatches").innerHTML = [...base, ...this.recent].map((c) => `<button class="sw" data-c="${c}" style="background:${c}" title="${c}"></button>`).join("");
+  }
+  _applyZoom() {
+    const cv = this.$("cv");
+    if (this.zoom === "fit") { cv.style.width = "100%"; cv.style.maxWidth = "1100px"; }
+    else { cv.style.width = this.zoom + "px"; cv.style.maxWidth = "none"; }
+    cv.style.aspectRatio = `${this.w} / ${this.h}`;
+  }
+
+  /* ------------------------------------------------------------- status */
+  _status(msg, kind = "") { const s = this.$("status"); s.textContent = msg; s.className = kind; s.title = msg; }
+  _showStatus(st) {
+    if (!st) return;
+    let t = st.version ? `Published ${st.version}` : "Not published yet";
+    if (st.frames) t += `, ${st.frames} frame(s), ${(st.bytes / 1024).toFixed(1)} KB`;
+    if (st.device_version != null) t += st.in_sync ? " | display in sync" : ` | display reports ${st.device_version}`;
+    this._status(t, st.in_sync === false ? "err" : "");
+  }
+  _setDirty(d) { this.dirty = d; this._syncToolbar(); }
+
+  /* -------------------------------------------------------- undo / redo */
+  _snapshot() { this._syncPixels(); return JSON.stringify({ p: this.playlist, f: this.frameIdx, l: this.layerId }); }
+  _pushUndo() {
+    this.undoStack.push(this._snapshot());
+    if (this.undoStack.length > 60) this.undoStack.shift();
+    this.redoStack = [];
+    this._syncToolbar();
+  }
+  /** Run a model change; consecutive changes with the same key within 1.2 s share one undo step. */
+  _mutate(key, fn, { immediate = false } = {}) {
+    const now = Date.now();
+    if (key !== this._lastKey || now - this._lastT > 1200) this._pushUndo();
+    this._lastKey = key;
+    this._lastT = now;
+    fn();
+    this._setDirty(true);
+    this._requestRender(immediate);
+  }
+  async _restore(json) {
+    const s = JSON.parse(json);
+    this.playlist = s.p;
+    this.frameIdx = clamp(s.f, 0, this.playlist.frames.length - 1);
+    this.layerId = s.l;
+    this.pix.clear();
+    this.dirtyPix.clear();
+    this._lastKey = null;
+    this.thumbs = {};
+    this._setDirty(true);
+    await this._selectFrame(this.frameIdx, true);
+    this._ensureThumbs();
+  }
+  async _undo() { if (!this.undoStack.length) return; this.redoStack.push(this._snapshot()); await this._restore(this.undoStack.pop()); this._syncToolbar(); }
+  async _redo() { if (!this.redoStack.length) return; this.undoStack.push(this._snapshot()); await this._restore(this.redoStack.pop()); this._syncToolbar(); }
+
+  /* ---------------------------------------------------------- pixel store */
+  async _ensurePixelCanvases(frame) {
+    for (const l of frame.layers) {
+      if (l.type !== "pixels" || this.pix.has(l.id)) continue;
+      const c = document.createElement("canvas");
+      c.width = this.w; c.height = this.h;
+      const ctx = c.getContext("2d", { willReadFrequently: true });
+      ctx.imageSmoothingEnabled = false;
+      this.pix.set(l.id, c);
+      try { ctx.drawImage(await loadImage(l.png), 0, 0); } catch (_) { /* blank layer */ }
+    }
+  }
+  _syncPixels() {
+    for (const id of this.dirtyPix) {
+      const c = this.pix.get(id);
+      for (const f of this.playlist.frames) { const l = f.layers.find((x) => x.id === id); if (l && c) l.png = c.toDataURL("image/png"); }
+    }
+    this.dirtyPix.clear();
+  }
+  _activePixelLayer(create = true) {
+    let l = this.layer;
+    if (l && l.type === "pixels") return l;
+    l = [...this.frame.layers].reverse().find((x) => x.type === "pixels");
+    if (l) { this.layerId = l.id; this._renderLayers(); this._renderLayerProps(); return l; }
+    if (!create) return null;
+    return this._addLayer("pixels", true);
+  }
+
+  /* --------------------------------------------------------------- frames */
+  async _selectFrame(i, keepLayer = false) {
+    this._syncPixels();
+    this.frameIdx = clamp(i, 0, this.playlist.frames.length - 1);
+    const f = this.frame;
+    await this._ensurePixelCanvases(f);
+    if (!keepLayer || !f.layers.some((l) => l.id === this.layerId)) {
+      this.layerId = (f.layers.find((l) => l.type === "text") || f.layers[f.layers.length - 1] || {}).id || null;
+    }
+    this.boxes = {}; this.errors = {}; this.resolved = {};
+    const t = this.thumbs[f.id];
+    if (t) { try { this.comp.getContext("2d").drawImage(await loadImage(t), 0, 0); } catch (_) {} }
+    this._renderFrames(); this._renderFrameProps(); this._renderLayers(); this._renderLayerProps();
+    this._applyZoom(); this._paint(); this._requestRender(true);
+  }
+  _blankFrame(name) {
+    const c = document.createElement("canvas"); c.width = this.w; c.height = this.h;
+    return { id: uid(), name, duration_ms: 3000, background: "#000000", layers: [{ id: uid(), type: "pixels", name: "Pixels", visible: true, png: c.toDataURL("image/png") }] };
+  }
+  _addFrame() {
+    this._pushUndo();
+    const f = this._blankFrame(`Frame ${this.playlist.frames.length + 1}`);
+    f.duration_ms = this.frame?.duration_ms || 3000;
+    this.playlist.frames.splice(this.frameIdx + 1, 0, f);
+    this._setDirty(true);
+    this._selectFrame(this.frameIdx + 1);
+  }
+  _dupFrame() {
+    this._pushUndo();
+    const copy = JSON.parse(JSON.stringify(this.frame));
+    copy.id = uid(); copy.name += " copy"; copy.layers.forEach((l) => (l.id = uid()));
+    if (this.thumbs[this.frame.id]) this.thumbs[copy.id] = this.thumbs[this.frame.id];
+    this.playlist.frames.splice(this.frameIdx + 1, 0, copy);
+    this._setDirty(true);
+    this._selectFrame(this.frameIdx + 1);
+  }
+  _delFrame() {
+    if (this.playlist.frames.length < 2) { this._status("A playlist needs at least one frame", "err"); return; }
+    this._pushUndo();
+    this.playlist.frames.splice(this.frameIdx, 1);
+    this._setDirty(true);
+    this._selectFrame(Math.min(this.frameIdx, this.playlist.frames.length - 1));
+  }
+  _moveFrame(from, to) {
+    const n = this.playlist.frames.length;
+    if (from === to || to < 0 || to >= n) return;
+    this._pushUndo();
+    const [f] = this.playlist.frames.splice(from, 1);
+    this.playlist.frames.splice(to, 0, f);
+    this.frameIdx = to;
+    this._setDirty(true);
+    this._renderFrames(); this._renderFrameProps();
+  }
+  _renderFrames() {
+    const fr = this.playlist.frames;
+    this.$("frames").innerHTML = fr.map((f, i) => `
+      <div class="frame ${i === this.frameIdx ? "sel" : ""}" data-i="${i}" draggable="true">
+        <img ${this.thumbs[f.id] ? `src="${this.thumbs[f.id]}"` : ""} alt="">
+        <div class="cap"><span>${i + 1}. ${esc(f.name)}</span><span>${(f.duration_ms / 1000).toFixed(f.duration_ms % 1000 ? 2 : 0)}s</span></div>
+      </div>`).join("");
+    const total = fr.reduce((a, f) => a + f.duration_ms, 0);
+    this.$("loopInfo").textContent = `${fr.length} frame(s), loop ${(total / 1000).toFixed(1)} s`;
+  }
+  _bindDrag() {
+    const list = this.$("frames");
+    let from = null;
+    list.addEventListener("dragstart", (e) => { const f = e.target.closest("[data-i]"); if (f) { from = Number(f.dataset.i); e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", String(from)); } });
+    list.addEventListener("dragover", (e) => { const f = e.target.closest("[data-i]"); if (f && from !== null) { e.preventDefault(); list.querySelectorAll(".dragover").forEach((x) => x.classList.remove("dragover")); f.classList.add("dragover"); } });
+    list.addEventListener("drop", (e) => { const f = e.target.closest("[data-i]"); e.preventDefault(); if (f && from !== null) this._moveFrame(from, Number(f.dataset.i)); from = null; });
+    list.addEventListener("dragend", () => { from = null; list.querySelectorAll(".dragover").forEach((x) => x.classList.remove("dragover")); });
+  }
+  async _ensureThumbs() {
+    const token = (this._thumbToken = (this._thumbToken || 0) + 1);
+    for (const f of [...this.playlist.frames]) {
+      if (token !== this._thumbToken) return;
+      if (this.thumbs[f.id]) continue;
+      try {
+        await this._ensurePixelCanvases(f);
+        const r = await this._ws("render_frame", { entry_id: this.entryId, frame: f });
+        this.thumbs[f.id] = r.png;
+        const img = this.shadowRoot.querySelector(`.frame[data-i="${this.playlist.frames.indexOf(f)}"] img`);
+        if (img) img.src = r.png;
+      } catch (_) { return; }
+    }
+  }
+
+  /* ----------------------------------------------------------- properties */
+  _renderFrameProps() {
+    const f = this.frame;
+    if (!f) return;
+    this.$("frameProps").innerHTML = `
+      <h4>Frame</h4>
+      <div class="row">
+        <label style="flex:2">Name<input type="text" data-scope="frame" data-k="name" value="${esc(f.name)}"></label>
+        <label>Time (s)<input type="number" min="0.05" max="3600" step="0.05" data-scope="frame" data-k="duration_s" value="${f.duration_ms / 1000}"></label>
+      </div>
+      <div class="row">
+        <label class="inline">Background <input type="color" data-scope="frame" data-k="background" value="${f.background}"></label>
+        <button data-act="allDur" title="Use this display time for every frame">Time to all</button>
+      </div>`;
+  }
+  _renderLayers() {
+    const f = this.frame;
+    if (!f) return;
+    const rows = [...f.layers].reverse().map((l) => `
+      <div class="layer ${l.id === this.layerId ? "sel" : ""} ${l.visible ? "" : "hidden"}" data-id="${l.id}">
+        <button data-act="vis" title="Show / hide">${l.visible ? "&#128065;" : "&ndash;"}</button>
+        <span class="nm">${l.type === "text" ? "T " : "&#9638; "}${esc(l.name)}</span>
+        <button data-act="up" title="Move up">&uarr;</button><button data-act="down" title="Move down">&darr;</button>
+        <button data-act="dup" title="Duplicate">&#10064;</button><button data-act="del" title="Delete">&times;</button>
+      </div>`);
+    this.$("layerList").innerHTML = rows.join("") || `<div class="hint">No layers: add one below.</div>`;
+  }
+  _renderLayerProps() {
+    const l = this.layer;
+    const box = this.$("layerProps");
+    if (!l) { box.innerHTML = `<div class="hint">Select a layer.</div>`; return; }
+    if (l.type === "pixels") {
+      box.innerHTML = `<h4>Pixel layer</h4>
+        <label class="hint">Name<input type="text" data-scope="layer" data-k="name" value="${esc(l.name)}" style="width:100%"></label>
+        <div class="row"><button data-act="clearLayer">Clear layer</button></div>
+        <div class="hint">Paint with Pencil / Eraser / Fill. Transparent pixels show what is underneath.</div>`;
+      return;
+    }
+    const fonts = this._fontOptions(l.font);
+    const num = (k, label, min, max) => `<label>${label}<input type="number" data-scope="layer" data-k="${k}" min="${min}" max="${max}" value="${l[k]}"></label>`;
+    const opt = (k, v, t) => `<option value="${v}" ${l[k] === v ? "selected" : ""}>${t}</option>`;
+    box.innerHTML = `<h4>Text layer</h4>
+      <label class="hint">Name<input type="text" data-scope="layer" data-k="name" value="${esc(l.name)}" style="width:100%"></label>
+      <label class="hint">Text (Home Assistant template, evaluated when you publish)<textarea id="txt" data-scope="layer" data-k="text" spellcheck="false">${esc(l.text)}</textarea></label>
+      <div class="row"><input type="text" id="entPick" list="ents" placeholder="entity_id" style="flex:1"><button data-act="insEnt">Insert state</button></div>
+      <div class="chips">
+        <button data-snip="{{ now().strftime('%H:%M') }}">time</button>
+        <button data-snip="{{ now().strftime('%d/%m') }}">date</button>
+        <button data-snip="{{ states('sensor.x') | round(1) }}">round</button>
+        <button data-snip="{{ state_attr('weather.home','temperature') }}">attr</button>
+        <button data-snip="{% if is_state('x.y','on') %}ON{% else %}OFF{% endif %}">if</button>
+      </div>
+      <div id="tplout" class="hint"></div>
+      <div class="row">
+        <label style="flex:2">Font<select data-scope="layer" data-k="font">${fonts}</select></label>
+        ${num("size", "Size (px)", 3, 256)}
+        <label class="inline"><input type="color" data-scope="layer" data-k="color" value="${l.color}"></label>
+      </div>
+      <div class="row">
+        <label>Align<select data-scope="layer" data-k="align">${opt("align", "left", "Left")}${opt("align", "center", "Center")}${opt("align", "right", "Right")}</select></label>
+        <label>Vertical<select data-scope="layer" data-k="valign">${opt("valign", "top", "Top")}${opt("valign", "middle", "Middle")}${opt("valign", "bottom", "Bottom")}</select></label>
+      </div>
+      <div class="row">
+        <label class="inline"><input type="checkbox" data-scope="layer" data-k="antialias" ${l.antialias ? "checked" : ""}> Anti-aliased</label>
+        <label class="inline"><input type="checkbox" data-scope="layer" data-k="wrap" ${l.wrap ? "checked" : ""}> Wrap</label>
+      </div>
+      <div class="row">${num("x", "X", -2048, 2048)}${num("y", "Y", -2048, 2048)}${num("w", "Box W", 1, 4096)}${num("h", "Box H (0=auto)", 0, 4096)}</div>
+      <div class="row">${num("line_spacing", "Line spacing", -20, 100)}
+        <label style="flex:2" title="Shown instead when the template fails or gives unavailable / unknown">Fallback<input type="text" data-scope="layer" data-k="fallback" value="${esc(l.fallback ?? "--")}"></label></div>`;
+    this._fillEntityList();
+    this._updateLayerFeedback();
+  }
+  _fontOptions(current) {
+    const groups = {};
+    for (const f of this.fonts) (groups[f.source] ||= []).push(f);
+    let html = `<option value="" ${current === "" ? "selected" : ""}>Built-in (default)</option>`;
+    for (const [src, list] of Object.entries(groups)) {
+      html += `<optgroup label="${esc(src === "google" ? "Google Fonts" : src === "fonts" ? "Local (config/led_playlist/fonts)" : "Extra directory")}">`;
+      html += list.map((f) => `<option value="${esc(f.id)}" ${current === f.id ? "selected" : ""}>${esc(f.family)} ${esc(f.style)}</option>`).join("");
+      html += `</optgroup>`;
+    }
+    if (current && !this.fonts.some((f) => f.id === current)) html += `<option value="${esc(current)}" selected>(missing) ${esc(current)}</option>`;
+    return html;
+  }
+  _fillEntityList() {
+    const dl = this.$("ents");
+    if (dl.childElementCount || !this._hass) return;
+    dl.innerHTML = Object.keys(this._hass.states).sort().slice(0, 4000).map((e) => `<option value="${esc(e)}">`).join("");
+  }
+  _updateLayerFeedback() {
+    const l = this.layer;
+    const out = this.$("tplout");
+    if (!out || !l || l.type !== "text") return;
+    const warn = this.errors[l.id];
+    const shown = this.resolved[l.id];
+    out.className = warn ? "err" : "hint";
+    out.textContent = (warn ? "Warning: " + warn + "\n" : "") + (shown !== undefined ? "Renders now as: " + shown + "  (frozen on the display when you publish)" : "");
+  }
+  _bindProps() {
+    const props = this.$("props");
+    props.addEventListener("input", (e) => {
+      const t = e.target;
+      const scope = t.dataset?.scope;
+      if (!scope) return;
+      const obj = scope === "frame" ? this.frame : this.layer;
+      if (!obj) return;
+      let k = t.dataset.k;
+      let v = t.type === "checkbox" ? t.checked : t.type === "number" ? t.valueAsNumber : t.value;
+      if (t.type === "number" && Number.isNaN(v)) return;
+      if (k === "duration_s") { k = "duration_ms"; v = Math.max(50, Math.round(v * 1000)); }
+      this._mutate(`${scope}:${obj.id}:${k}`, () => { obj[k] = v; });
+      if (k === "name" || k === "duration_ms") { this._renderFrames(); this._renderLayers(); }
+      if (k === "background" || k === "font") this._requestRender(true);
+    });
+    props.addEventListener("click", (e) => {
+      const b = e.target.closest("button");
+      if (!b) return;
+      if (b.dataset.snip) return this._insertText(b.dataset.snip);
+      const row = e.target.closest(".layer");
+      if (row) return this._layerAction(row.dataset.id, b.dataset.act, true) ;
+      switch (b.dataset.act) {
+        case "allDur": this._mutate("alldur", () => this.playlist.frames.forEach((f) => (f.duration_ms = this.frame.duration_ms))); this._renderFrames(); break;
+        case "clearLayer": this._clearLayer(); break;
+        case "insEnt": { const v = this.$("entPick").value.trim(); if (v) this._insertText(`{{ states('${v}') }}`); break; }
+      }
+    });
+    props.addEventListener("click", (e) => {
+      const row = e.target.closest(".layer");
+      if (row && !e.target.closest("button")) { this.layerId = row.dataset.id; this._renderLayers(); this._renderLayerProps(); this._paint(); }
+    });
+  }
+  _insertText(s) {
+    const ta = this.$("txt");
+    const l = this.layer;
+    if (!ta || !l) return;
+    const a = ta.selectionStart ?? ta.value.length, b = ta.selectionEnd ?? a;
+    ta.value = ta.value.slice(0, a) + s + ta.value.slice(b);
+    ta.focus(); ta.selectionStart = ta.selectionEnd = a + s.length;
+    this._mutate(`layer:${l.id}:text`, () => { l.text = ta.value; });
+  }
+
+  /* --------------------------------------------------------------- layers */
+  _addLayer(type, silent = false) {
+    if (!silent) this._pushUndo();
+    const l = type === "pixels"
+      ? (() => { const c = document.createElement("canvas"); c.width = this.w; c.height = this.h; return { id: uid(), type, name: "Pixels", visible: true, png: c.toDataURL("image/png") }; })()
+      : { id: uid(), type, name: "Text", visible: true, text: "Hello", font: "", size: 12, color: "#ffffff", x: 0, y: 0, w: this.w, h: 0, align: "left", valign: "top", antialias: false, wrap: true, line_spacing: 0, fallback: "--" };
+    this.frame.layers.push(l);
+    this.layerId = l.id;
+    if (type === "pixels") { const c = document.createElement("canvas"); c.width = this.w; c.height = this.h; this.pix.set(l.id, c); c.getContext("2d", { willReadFrequently: true }); }
+    this._setDirty(true);
+    this._renderLayers(); this._renderLayerProps(); this._requestRender(true);
+    return l;
+  }
+  _layerAction(id, act, fromRow) {
+    const layers = this.frame.layers;
+    const i = layers.findIndex((l) => l.id === id);
+    if (i < 0) return;
+    if (act === "vis") { this._pushUndo(); layers[i].visible = !layers[i].visible; }
+    else if (act === "up" || act === "down") {
+      const j = act === "up" ? i + 1 : i - 1; // list is shown top first: "up" = later in the array
+      if (j < 0 || j >= layers.length) return;
+      this._pushUndo(); [layers[i], layers[j]] = [layers[j], layers[i]];
+    } else if (act === "del") {
+      this._pushUndo(); layers.splice(i, 1);
+      if (this.layerId === id) this.layerId = (layers[Math.min(i, layers.length - 1)] || {}).id || null;
+    } else if (act === "dup") {
+      this._syncPixels(); this._pushUndo();
+      const c = JSON.parse(JSON.stringify(layers[i])); c.id = uid(); c.name += " copy";
+      layers.splice(i + 1, 0, c); this.layerId = c.id;
+      this._ensurePixelCanvases(this.frame);
+    } else return;
+    this._setDirty(true);
+    this._renderLayers(); this._renderLayerProps(); this._requestRender(true);
+  }
+  _clearLayer() {
+    const l = this._activePixelLayer(false);
+    if (!l) return;
+    this._pushUndo();
+    const c = this.pix.get(l.id);
+    c.getContext("2d").clearRect(0, 0, this.w, this.h);
+    this.dirtyPix.add(l.id); this._setDirty(true); this._requestRender(true);
+  }
+
+  /* -------------------------------------------------------------- render */
+  _requestRender(immediate = false) {
+    clearTimeout(this._rt);
+    this._rt = setTimeout(() => this._doRender(), immediate ? 0 : 120);
+  }
+  async _doRender() {
+    if (!this.frame) return;
+    const seq = ++this._seq;
+    this._syncPixels();
+    const frame = this.frame;
+    try {
+      const res = await this._ws("render_frame", { entry_id: this.entryId, frame });
+      if (seq !== this._seq || frame !== this.frame) return;
+      this.boxes = res.boxes; this.errors = res.errors; this.resolved = res.resolved;
+      this.comp.getContext("2d").drawImage(await loadImage(res.png), 0, 0);
+      this.thumbs[frame.id] = res.png;
+      const img = this.shadowRoot.querySelector(`.frame[data-i="${this.frameIdx}"] img`);
+      if (img) img.src = res.png;
+      this._paint();
+      this._updateLayerFeedback();
+    } catch (e) {
+      this._status("Preview failed: " + errText(e), "err");
+    }
+  }
+  _paint() {
+    const cv = this.$("cv");
+    if (!cv || !this.frame) return;
+    paintDisplay(cv, this.comp, this.w, this.h, { led: this.led, grid: this.grid });
+    const ctx = cv.getContext("2d");
+    const drawBox = (b, strong) => {
+      ctx.strokeStyle = strong ? "#ff9800" : "rgba(255,152,0,.45)";
+      ctx.lineWidth = strong ? 2 : 1;
+      ctx.setLineDash([6, 4]);
+      ctx.strokeRect(b[0] * SCALE + 0.5, b[1] * SCALE + 0.5, b[2] * SCALE, b[3] * SCALE);
+      ctx.setLineDash([]);
+    };
+    const l = this.layer;
+    if (l && l.type === "text" && this.boxes[l.id]) drawBox(this.boxes[l.id], true);
+    if (this.tool === "move") for (const [id, b] of Object.entries(this.boxes)) if (!l || id !== l.id) drawBox(b, false);
+  }
+
+  /* --------------------------------------------------------------- canvas */
+  _pos(e) {
+    const r = this.$("cv").getBoundingClientRect();
+    return [clamp(Math.floor(((e.clientX - r.left) / r.width) * this.w), 0, this.w - 1), clamp(Math.floor(((e.clientY - r.top) / r.height) * this.h), 0, this.h - 1)];
+  }
+  _plot(x, y, erase) {
+    const l = this._activePixelLayer();
+    const lc = this.pix.get(l.id).getContext("2d");
+    const cc = this.comp.getContext("2d");
+    const b = this.brush, o = Math.floor(b / 2);
+    if (erase) { lc.clearRect(x - o, y - o, b, b); cc.fillStyle = this.frame.background; cc.fillRect(x - o, y - o, b, b); }
+    else { lc.fillStyle = this.color; lc.fillRect(x - o, y - o, b, b); cc.fillStyle = this.color; cc.fillRect(x - o, y - o, b, b); }
+    this.dirtyPix.add(l.id);
+  }
+  _line(x0, y0, x1, y1, erase) {
+    const dx = Math.abs(x1 - x0), dy = -Math.abs(y1 - y0), sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
+    let err = dx + dy;
+    for (;;) {
+      this._plot(x0, y0, erase);
+      if (x0 === x1 && y0 === y1) break;
+      const e2 = 2 * err;
+      if (e2 >= dy) { err += dy; x0 += sx; }
+      if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+  }
+  _flood(x, y) {
+    const l = this._activePixelLayer();
+    const w = this.w, h = this.h;
+    const cctx = this.comp.getContext("2d");
+    const lctx = this.pix.get(l.id).getContext("2d");
+    const layerImg = lctx.getImageData(0, 0, w, h);
+    // "This layer" (default): the region is defined by the layer's own pixels, so other layers
+    // (text, other pixel layers) never leave holes. "All layers": the region is what you see.
+    const compImg = this.fillAll ? cctx.getImageData(0, 0, w, h) : null;
+    const src = (compImg || layerImg).data;
+    const at = (px, py) => (py * w + px) * 4;
+    const i0 = at(x, y);
+    const t = [src[i0], src[i0 + 1], src[i0 + 2], src[i0 + 3]];
+    const [nr, ng, nb] = hex2rgb(this.color);
+    const seen = new Uint8Array(w * h);
+    const stack = [[x, y]];
+    while (stack.length) {
+      const [px, py] = stack.pop();
+      if (px < 0 || py < 0 || px >= w || py >= h || seen[py * w + px]) continue;
+      seen[py * w + px] = 1;
+      const i = at(px, py);
+      if (src[i] !== t[0] || src[i + 1] !== t[1] || src[i + 2] !== t[2] || src[i + 3] !== t[3]) continue;
+      layerImg.data.set([nr, ng, nb, 255], i);
+      if (compImg) compImg.data.set([nr, ng, nb, 255], i);
+      stack.push([px + 1, py], [px - 1, py], [px, py + 1], [px, py - 1]);
+    }
+    lctx.putImageData(layerImg, 0, 0);
+    if (compImg) cctx.putImageData(compImg, 0, 0);
+    this.dirtyPix.add(l.id);
+  }
+  _hitText(x, y) {
+    const layers = [...this.frame.layers].reverse();
+    for (const l of layers) {
+      const b = this.boxes[l.id];
+      if (l.type === "text" && l.visible && b && x >= b[0] && x < b[0] + b[2] && y >= b[1] && y < b[1] + Math.max(b[3], 1)) return l;
+    }
+    return null;
+  }
+  _bindCanvas() {
+    const cv = this.$("cv");
+    let drag = null;
+    cv.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 || !this.frame) return;
+      cv.setPointerCapture(e.pointerId);
+      const [x, y] = this._pos(e);
+      if (this.tool === "picker") {
+        const p = this.comp.getContext("2d").getImageData(x, y, 1, 1).data;
+        this._setColor(rgb2hex(p[0], p[1], p[2]), true);
+        return;
+      }
+      if (this.tool === "move") {
+        const l = this._hitText(x, y);
+        if (!l) return;
+        if (this.layerId !== l.id) { this.layerId = l.id; this._renderLayers(); this._renderLayerProps(); }
+        this._pushUndo();
+        drag = { kind: "move", l, sx: x, sy: y, ox: l.x, oy: l.y };
+        return;
+      }
+      this._pushUndo();
+      this._lastKey = null;
+      if (this.tool === "fill") { this._flood(x, y); this._setDirty(true); this._paint(); this._requestRender(true); return; }
+      const erase = this.tool === "eraser" || e.buttons === 2;
+      drag = { kind: "paint", erase, lx: x, ly: y };
+      this._plot(x, y, erase);
+      this._paint();
+    });
+    cv.addEventListener("pointermove", (e) => {
+      const [x, y] = this._pos(e);
+      const p = this.comp.getContext("2d").getImageData(x, y, 1, 1).data;
+      this.$("coord").textContent = `x ${x}, y ${y}   ${rgb2hex(p[0], p[1], p[2])}`;
+      if (!drag) return;
+      if (drag.kind === "paint") {
+        this._line(drag.lx, drag.ly, x, y, drag.erase);
+        drag.lx = x; drag.ly = y;
+        cancelAnimationFrame(this._raf);
+        this._raf = requestAnimationFrame(() => this._paint());
+      } else {
+        const nx = drag.ox + (x - drag.sx), ny = drag.oy + (y - drag.sy);
+        if (nx !== drag.l.x || ny !== drag.l.y) {
+          drag.l.x = nx; drag.l.y = ny;
+          const b = this.boxes[drag.l.id]; if (b) { b[0] = nx; b[1] = ny; }
+          this._setDirty(true); this._paint();
+          this._syncXY(drag.l);
+          clearTimeout(this._rt); this._rt = setTimeout(() => this._doRender(), 40);
+        }
+      }
+    });
+    const end = () => {
+      if (!drag) return;
+      const kind = drag.kind;
+      drag = null;
+      this._setDirty(true);
+      if (kind === "paint") this._requestRender(true);
+    };
+    cv.addEventListener("pointerup", end);
+    cv.addEventListener("pointercancel", end);
+    cv.addEventListener("contextmenu", (e) => e.preventDefault());
+  }
+  _syncXY(l) {
+    for (const k of ["x", "y"]) { const i = this.shadowRoot.querySelector(`#layerProps [data-k="${k}"]`); if (i) i.value = l[k]; }
+  }
+  _key(e) {
+    const path = e.composedPath();
+    const typing = path.some((n) => n.tagName === "INPUT" || n.tagName === "TEXTAREA" || n.tagName === "SELECT");
+    if ((e.ctrlKey || e.metaKey) && !typing) {
+      if (e.key === "z" && !e.shiftKey) { e.preventDefault(); this._undo(); }
+      else if (e.key === "y" || (e.key === "z" && e.shiftKey)) { e.preventDefault(); this._redo(); }
+      else if (e.key === "s") { e.preventDefault(); this._save(); }
+      return;
+    }
+    if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
+    const tools = { p: "pencil", e: "eraser", f: "fill", i: "picker", v: "move" };
+    if (tools[e.key.toLowerCase()]) return this._setTool(tools[e.key.toLowerCase()]);
+    const l = this.layer;
+    const d = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+    if (d && l && l.type === "text") {
+      e.preventDefault();
+      const s = e.shiftKey ? 8 : 1;
+      this._mutate(`nudge:${l.id}`, () => { l.x += d[0] * s; l.y += d[1] * s; });
+      this._syncXY(l);
+    }
+  }
+
+  /* --------------------------------------------------------- save / publish */
+  async _save() {
+    this._syncPixels();
+    try {
+      await this._ws("save", { entry_id: this.entryId, playlist: this.playlist });
+      this._setDirty(false);
+      this._status("Saved", "ok");
+    } catch (e) { this._status("Save failed: " + errText(e), "err"); }
+  }
+  async _publish(force = false) {
+    this._syncPixels();
+    this._status("Publishing…");
+    this.$("publish").disabled = true;
+    try {
+      const r = await this._ws("publish", { entry_id: this.entryId, playlist: this.playlist, force });
+      this._setDirty(false);
+      const i = r.info;
+      const enc = i.encodings.filter((e) => e === 1).length;
+      const base = i.skipped ? `Unchanged (version ${i.version}), nothing sent. Shift+click to force.` : `Published ${i.version}: ${i.frames} frame(s), ${(i.bytes / 1024).toFixed(1)} KB (${enc} RLE)`;
+      const w = i.warnings || [];
+      this._status(w.length ? `${base} | ${w.length} warning(s): ${w.join(" ; ")}` : base, w.length ? "err" : "ok");
+    } catch (e) { this._status("Publish failed: " + errText(e), "err"); }
+    this.$("publish").disabled = false;
+  }
+
+  /* ----------------------------------------------------------------- fonts */
+  _openFonts() {
+    const dlg = this.$("fontDlg");
+    const render = (msg = "", err = false) => {
+      dlg.innerHTML = `
+        <h3 style="margin-top:0">Fonts</h3>
+        <div class="sec"><h4>Add from Google Fonts</h4>
+          <div class="row">
+            <label style="flex:3">Family<input type="text" id="gfFam" list="gfList" placeholder="Press Start 2P"></label>
+            <label>Weight<select id="gfW">${[100, 200, 300, 400, 500, 600, 700, 800, 900].map((w) => `<option ${w === 400 ? "selected" : ""}>${w}</option>`).join("")}</select></label>
+            <label class="inline"><input type="checkbox" id="gfI"> Italic</label>
+          </div>
+          <datalist id="gfList">${["Press Start 2P", "Silkscreen", "VT323", "Pixelify Sans", "Tiny5", "Jersey 10", "DotGothic16", "Roboto", "Roboto Mono", "Open Sans", "Inter", "Oswald", "Orbitron"].map((f) => `<option value="${f}">`).join("")}</datalist>
+          <div class="row"><button class="primary" id="gfAdd">Download</button><span class="hint">Pixel fonts (Press Start 2P, Silkscreen, VT323, Pixelify Sans) look best on a 64 px panel with crisp rendering.</span></div>
+        </div>
+        <div class="sec"><h4>Your own font files</h4>
+          <div class="hint">Copy .ttf / .otf files into <code>${esc(this.fontsDir)}</code> (sub-folders allowed), then rescan.</div>
+          <div class="row"><button id="rescan">Rescan</button></div></div>
+        <div class="sec"><h4>Installed (${this.fonts.length})</h4>
+          <div style="max-height:200px;overflow:auto"><table><tr><th>Family</th><th>Style</th><th>Source</th></tr>${this.fonts.map((f) => `<tr><td>${esc(f.family)}</td><td>${esc(f.style)}</td><td>${esc(f.source)}</td></tr>`).join("") || `<tr><td colspan=3 class="hint">None yet. The built-in font is always available.</td></tr>`}</table></div></div>
+        <div id="fMsg" class="hint" style="${err ? "color:var(--error-color,#c00)" : ""}">${esc(msg)}</div>
+        <div class="row" style="justify-content:flex-end"><button id="fClose">Close</button></div>`;
+      dlg.querySelector("#fClose").onclick = () => dlg.close();
+      dlg.querySelector("#rescan").onclick = async () => {
+        try { const r = await this._ws("fonts", { entry_id: this.entryId, rescan: true }); this.fonts = r.fonts; this._renderLayerProps(); render(`Found ${r.fonts.length} font(s)`); } catch (e) { render(errText(e), true); }
+      };
+      dlg.querySelector("#gfAdd").onclick = async () => {
+        const family = dlg.querySelector("#gfFam").value.trim();
+        if (!family) return;
+        const msgEl = dlg.querySelector("#fMsg");
+        msgEl.textContent = "Downloading…";
+        try {
+          const r = await this._ws("font_google", { entry_id: this.entryId, family, weight: Number(dlg.querySelector("#gfW").value), italic: dlg.querySelector("#gfI").checked });
+          this.fonts = r.fonts; this._renderLayerProps(); render(`Added ${family}`);
+        } catch (e) { render(errText(e), true); }
+      };
+    };
+    render();
+    dlg.showModal();
+  }
+}
+
+/* ============================================================== Card */
+class LedPlaylistCard extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    this._frames = [];
+    this._i = 0;
+    this._timers = [];
+    this._hass = null;
+    this._config = {};
+  }
+  static getStubConfig() { return { led: true }; }
+  setConfig(config) {
+    this._config = { led: true, refresh: 30, ...config };
+    this.shadowRoot.innerHTML = `<style>${SHARED_CSS}
+      ha-card { overflow:hidden; } .wrap { padding:${this._config.title ? "0 12px 12px" : "12px"}; }
+      canvas { width:100%; display:block; border-radius:6px; background:#000; aspect-ratio:2/1; }
+      .meta { display:flex; justify-content:space-between; align-items:center; font-size:12px; color:var(--secondary-text-color); margin-top:6px; min-height:24px; }
+    </style>
+    <ha-card ${this._config.title ? `header="${esc(this._config.title)}"` : ""}><div class="wrap">
+      <canvas id="cv"></canvas><div class="meta"><span id="info">Loading…</span><button id="pub" style="display:none">Publish</button></div></div></ha-card>`;
+    this.shadowRoot.getElementById("pub").onclick = () => this._publish();
+  }
+  set hass(h) {
+    const first = !this._hass;
+    this._hass = h;
+    if (first && this.isConnected) this._start();
+  }
+  connectedCallback() { if (this._hass && !this._timers.length) this._start(); }
+  disconnectedCallback() { this._stop(); }
+  getCardSize() { return 4; }
+
+  _stop() { this._timers.forEach((t) => (t.i ? clearInterval(t.id) : clearTimeout(t.id))); this._timers = []; }
+  _later(fn, ms) { const t = { id: setTimeout(fn, ms), i: false }; this._timers.push(t); }
+  async _start() {
+    this._stop();
+    await this._load();
+    this._timers.push({ id: setInterval(() => this._load(), Math.max(5, this._config.refresh) * 1000), i: true });
+    this._cycle();
+    const pub = this.shadowRoot.getElementById("pub");
+    pub.style.display = this._config.show_publish && this._hass.user?.is_admin ? "" : "none";
+  }
+  async _entry() {
+    if (this._config.entry_id) return this._config.entry_id;
+    const list = await this._hass.connection.sendMessagePromise({ type: WS + "list" });
+    return list[0]?.entry_id;
+  }
+  async _load() {
+    try {
+      this._entryId = this._entryId || (await this._entry());
+      if (!this._entryId) { this.shadowRoot.getElementById("info").textContent = "No LED Playlist display configured"; return; }
+      const r = await this._hass.connection.sendMessagePromise({ type: WS + "preview", entry_id: this._entryId, source: this._config.source === "draft" ? "draft" : "published" });
+      this._w = r.width; this._h = r.height;
+      if (!r.frames.length) {
+        this._frames = [];
+        this.shadowRoot.getElementById("info").textContent = "Nothing published yet";
+        const cv0 = this.shadowRoot.getElementById("cv");
+        cv0.getContext("2d").clearRect(0, 0, cv0.width, cv0.height);
+        return;
+      }
+      this._published_at = r.published_at;
+      this._frames = await Promise.all(r.frames.map(async (f) => {
+        const c = document.createElement("canvas"); c.width = r.width; c.height = r.height;
+        c.getContext("2d").drawImage(await loadImage(f.png), 0, 0);
+        return { c, ms: f.duration_ms, errors: Object.keys(f.errors || {}).length };
+      }));
+      this.shadowRoot.getElementById("cv").style.aspectRatio = `${r.width} / ${r.height}`;
+      if (!this._shown) this._cycle();
+    } catch (e) { this.shadowRoot.getElementById("info").textContent = errText(e); }
+  }
+  _cycle() {
+    if (!this._frames.length || this._shown) return;
+    this._shown = true;
+    const step = () => {
+      if (!this.isConnected || !this._frames.length) { this._shown = false; return; }
+      if (this._i >= this._frames.length) this._i = 0;
+      const f = this._frames[this._i];
+      const cv = this.shadowRoot.getElementById("cv");
+      const css = cv.getBoundingClientRect().width || 400;
+      const scale = clamp(Math.round((css * (window.devicePixelRatio || 1)) / this._w), 2, 10);
+      paintDisplay(cv, f.c, this._w, this._h, { led: this._config.led, scale });
+      this.shadowRoot.getElementById("info").textContent = `Frame ${this._i + 1}/${this._frames.length}${f.errors ? " (template error)" : ""}${this._config.source === "draft" ? " (draft)" : this._published_at ? " | published " + new Date(this._published_at * 1000).toLocaleString() : ""}`;
+      this._i++;
+      this._later(step, Math.max(50, f.ms));
+    };
+    step();
+  }
+  async _publish() {
+    const info = this.shadowRoot.getElementById("info");
+    try { await this._hass.connection.sendMessagePromise({ type: WS + "publish", entry_id: this._entryId }); info.textContent = "Published"; }
+    catch (e) { info.textContent = errText(e); }
+  }
+}
+
+if (!customElements.get("led-playlist-panel")) customElements.define("led-playlist-panel", LedPlaylistPanel);
+if (!customElements.get("led-playlist-card")) customElements.define("led-playlist-card", LedPlaylistCard);
+window.customCards = window.customCards || [];
+if (!window.customCards.some((c) => c.type === "led-playlist-card")) {
+  window.customCards.push({ type: "led-playlist-card", name: "LED Playlist", description: "Live preview of an LED Playlist display (frames cycle with their display times).", preview: false });
+}

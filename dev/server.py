@@ -1,0 +1,180 @@
+"""Dev harness: serves the frontend against the real renderer/encoder, with jinja2 standing in for HA templates.
+
+    .venv-test/bin/python dev/server.py [port]
+"""
+
+import json
+import sys
+import types
+from datetime import datetime
+from pathlib import Path
+
+from aiohttp import web
+from jinja2.sandbox import SandboxedEnvironment
+
+ROOT = Path(__file__).parent.parent
+PKG_DIR = ROOT / "custom_components" / "led_playlist"
+pkg = types.ModuleType("lp")
+pkg.__path__ = [str(PKG_DIR)]
+sys.modules["lp"] = pkg
+
+from lp import encoding, fonts, model, renderer  # noqa: E402
+
+W, H = 128, 64
+DATA = ROOT / "dev" / "data"
+DATA.mkdir(exist_ok=True)
+FONTS_DIR = DATA / "fonts"
+FONTS_DIR.mkdir(exist_ok=True)
+STORE = DATA / "playlist.json"
+registry = fonts.FontRegistry([("fonts", FONTS_DIR)])
+
+STATES = {
+    "sensor.outdoor_temp": ("21.37", {"unit_of_measurement": "°C"}),
+    "sensor.power": ("1234", {}),
+    "light.kitchen": ("on", {}),
+    "weather.home": ("sunny", {"temperature": 19}),
+}
+env = SandboxedEnvironment()
+env.globals.update(
+    states=lambda e: STATES.get(e, ("unknown", {}))[0],
+    state_attr=lambda e, a: STATES.get(e, ("", {}))[1].get(a),
+    is_state=lambda e, s: STATES.get(e, ("unknown", {}))[0] == s,
+    now=lambda: datetime.now(),
+)
+
+playlist = model.normalize_playlist(json.loads(STORE.read_text()) if STORE.exists() else None, W, H)
+last_messages: list[bytes] = []
+status = {"version": None, "published_at": None, "frames": 0, "bytes": 0, "encodings": [], "skipped": False,
+          "reason": "", "error": None, "device_version": None, "in_sync": None}
+
+
+def resolve(frame):
+    texts, errors = {}, {}
+    for layer in frame["layers"]:
+        if layer["type"] != "text" or not layer["visible"]:
+            continue
+        fb = layer["fallback"]
+        if not model.has_template(layer["text"]):
+            texts[layer["id"]] = layer["text"]
+            continue
+        try:
+            out = env.from_string(layer["text"]).render()
+        except Exception as err:  # noqa: BLE001
+            texts[layer["id"]], errors[layer["id"]] = fb, f"template failed ({err}), used {fb!r}"
+            continue
+        if model.is_bad_value(out):
+            texts[layer["id"]], errors[layer["id"]] = fb, f"template gave {out!r}, used {fb!r}"
+        else:
+            texts[layer["id"]] = out
+    return texts, errors
+
+
+def render_frame(frame):
+    frame = model.normalize_frame(frame, W, H)
+    texts, errors = resolve(frame)
+    res = renderer.render_for_preview(frame, texts, registry, (W, H))
+    resolved = {k: v for k, v in texts.items() if model.has_template(next(l["text"] for l in frame["layers"] if l["id"] == k))}
+    return {**res, "errors": errors, "resolved": resolved}
+
+
+def publish(force=False):
+    global last_messages
+    raws, enc = [], []
+    for f in playlist["frames"]:
+        texts, _ = resolve(f)
+        img, _b = renderer.render_frame(f, texts, registry, (W, H))
+        raw, e, payload = renderer.encode_frame_for_device(img)
+        raws.append((raw, f["duration_ms"]))
+        enc.append((e, payload, f["duration_ms"]))
+    import random
+    version = encoding.compute_version(raws, W, H, random.getrandbits(32) if force else 0)
+    last_messages = [
+        encoding.build_message(encoding=e, payload=p, version=version, index=i, count=len(enc), duration_ms=ms, width=W, height=H)
+        for i, (e, p, ms) in enumerate(enc)
+    ]
+    for m in last_messages:
+        encoding.parse_message(m)  # firmware-equivalent validation
+    import time
+    status.update(version=f"{version:08X}", published_at=time.time(), frames=len(enc), bytes=sum(map(len, last_messages)),
+                  encodings=[e for e, _, _ in enc])
+    return {"playlist": playlist, "status": status, "info": status}
+
+
+async def handle_ws(request):
+    global playlist
+    msg = await request.json()
+    t = msg["type"].split("/", 1)[1]
+    try:
+        if t == "list":
+            res = [{"entry_id": "dev", "title": "Dev display", "width": W, "height": H}]
+        elif t == "get":
+            res = {"title": "Dev display", "width": W, "height": H, "playlist": playlist, "status": status,
+                   "fonts": registry.list(), "fonts_dir": str(FONTS_DIR)}
+        elif t == "save":
+            playlist = model.normalize_playlist(msg["playlist"], W, H)
+            STORE.write_text(json.dumps(playlist))
+            res = {"playlist": playlist}
+        elif t == "render_frame":
+            res = render_frame(msg["frame"])
+        elif t == "preview":
+            res = {"width": W, "height": H, "frames": [
+                {"id": f["id"], "duration_ms": f["duration_ms"], **{k: v for k, v in render_frame(f).items() if k in ("png", "errors")}}
+                for f in playlist["frames"]]}
+        elif t == "publish":
+            if "playlist" in msg:
+                playlist = model.normalize_playlist(msg["playlist"], W, H)
+                STORE.write_text(json.dumps(playlist))
+            res = publish(msg.get("force", False))
+        elif t == "fonts":
+            res = {"fonts": registry.scan() if msg.get("rescan") else registry.list(), "fonts_dir": str(FONTS_DIR)}
+        elif t == "font_google":
+            import aiohttp
+            async with aiohttp.ClientSession() as s:
+                await fonts.download_google_font(s, FONTS_DIR, msg["family"], msg.get("weight", 400), msg.get("italic", False))
+            res = {"fonts": registry.scan()}
+        else:
+            raise ValueError("unknown command " + t)
+        return web.json_response({"result": res})
+    except Exception as err:  # noqa: BLE001
+        return web.json_response({"error": {"code": "dev_error", "message": str(err)}})
+
+
+async def last(request):
+    return web.json_response([encoding.parse_message(m) | {"raw565": len(m)} for m in last_messages])
+
+
+INDEX = """<!doctype html><meta charset=utf-8><title>dev</title>
+<style>html,body{margin:0;height:100%;background:#fafafa;--primary-color:#03a9f4;--primary-text-color:#212121;--secondary-text-color:#727272;--divider-color:#ddd;--card-background-color:#fff;--secondary-background-color:#f0f0f0;--primary-background-color:#fafafa}</style>
+<script type=module src="/static/led-playlist.js"></script>
+<body><led-playlist-panel style="height:100vh"></led-playlist-panel>
+<script type=module>
+const send = (msg) => fetch('/ws',{method:'POST',body:JSON.stringify(msg)}).then(r=>r.json()).then(j=>j.error?Promise.reject(j.error):j.result);
+const el = document.querySelector('led-playlist-panel');
+await customElements.whenDefined('led-playlist-panel');
+el.hass = {connection:{sendMessagePromise:send}, states:%STATES%, user:{is_admin:true}};
+</script>"""
+CARD = """<!doctype html><meta charset=utf-8><title>card</title>
+<style>body{margin:20px;max-width:520px;background:#fafafa;--primary-color:#03a9f4;--primary-text-color:#212121;--secondary-text-color:#727272;--divider-color:#ddd;--card-background-color:#fff;--secondary-background-color:#f0f0f0}ha-card{display:block;background:#fff;border-radius:12px;box-shadow:0 1px 4px #0003}</style>
+<script type=module src="/static/led-playlist.js"></script>
+<body><led-playlist-card id=c></led-playlist-card>
+<script type=module>
+const send = (msg) => fetch('/ws',{method:'POST',body:JSON.stringify(msg)}).then(r=>r.json()).then(j=>j.error?Promise.reject(j.error):j.result);
+await customElements.whenDefined('led-playlist-card');
+const c=document.getElementById('c'); c.setConfig({title:'Hall display', show_publish:true, refresh:10});
+c.hass={connection:{sendMessagePromise:send}, user:{is_admin:true}};
+</script>"""
+
+
+def main():
+    port = int(sys.argv[1]) if len(sys.argv) > 1 else 8123
+    app = web.Application(client_max_size=16 * 1024 * 1024)
+    app.router.add_post("/ws", handle_ws)
+    app.router.add_get("/last", last)
+    app.router.add_get("/", lambda r: web.Response(text=INDEX.replace("%STATES%", json.dumps({k: {} for k in STATES})), content_type="text/html"))
+    app.router.add_get("/card", lambda r: web.Response(text=CARD, content_type="text/html"))
+    app.router.add_static("/static/", PKG_DIR / "frontend", show_index=False)
+    web.run_app(app, port=port, print=lambda *_: None)
+
+
+if __name__ == "__main__":
+    main()

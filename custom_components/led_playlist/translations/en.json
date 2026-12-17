@@ -1,0 +1,66 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Add an LED display",
+        "description": "Frames are sent over MQTT, one message per frame (20-byte header + RGB565, RLE when smaller). Templates are evaluated when you publish and frozen on the display.",
+        "data": {
+          "name": "Name",
+          "width": "Width (px)",
+          "height": "Height (px)",
+          "frame_topic": "Frame topic (publish)",
+          "status_topic": "Version report topic (subscribe, optional)",
+          "qos": "MQTT QoS",
+          "frame_delay_ms": "Delay between frame messages (ms)",
+          "extra_font_dir": "Extra font directory (must be in allowlist_external_dirs)",
+          "resend_on_mismatch": "Resend the last published playlist when the display reports a different version"
+        },
+        "data_description": {
+          "status_topic": "Where the ESP reports the playlist version it runs (8 hex digits). Needed for the resend option."
+        }
+      }
+    },
+    "error": {
+      "invalid_publish_topic": "Not a valid MQTT publish topic (no wildcards).",
+      "invalid_subscribe_topic": "Not a valid MQTT topic."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "LED display settings",
+        "data": {
+          "frame_topic": "Frame topic (publish)",
+          "status_topic": "Version report topic (subscribe, optional)",
+          "qos": "MQTT QoS",
+          "frame_delay_ms": "Delay between frame messages (ms)",
+          "extra_font_dir": "Extra font directory (must be in allowlist_external_dirs)",
+          "resend_on_mismatch": "Resend the last published playlist when the display reports a different version"
+        },
+        "data_description": {
+          "status_topic": "Where the ESP reports the playlist version it runs (8 hex digits). Needed for the resend option."
+        }
+      }
+    },
+    "error": {
+      "invalid_publish_topic": "Not a valid MQTT publish topic (no wildcards).",
+      "invalid_subscribe_topic": "Not a valid MQTT topic."
+    }
+  },
+  "services": {
+    "publish": {
+      "name": "Publish playlist",
+      "description": "Render the playlist and send it to the display over MQTT.",
+      "fields": {
+        "entry_id": {
+          "name": "Display",
+          "description": "Leave empty to publish all displays."
+        },
+        "force": {
+          "name": "Force",
+          "description": "Send even if nothing changed."
+        }
+      }
+    }
+  }
+}
