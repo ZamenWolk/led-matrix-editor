@@ -1,0 +1,14 @@
+homeassistant:
+  name: LedPlaylist E2E
+  latitude: 50.85
+  longitude: 4.35
+  time_zone: Europe/Brussels
+frontend:
+http:
+api:
+config:
+websocket_api:
+logger:
+  default: warning
+  logs:
+    custom_components.led_playlist: debug

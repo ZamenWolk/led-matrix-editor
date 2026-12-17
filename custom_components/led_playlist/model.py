@@ -1,0 +1,210 @@
+"""Playlist data model + sanitising (hass-free).
+
+playlist = {"version": 1, "frames": [frame, ...]}
+frame    = {id, name, duration_ms, background: "#rrggbb", layers: [layer, ...]}   # layers bottom -> top
+layer    = {id, type: "pixels"|"text", name, visible, ...}
+  pixels: png  -> "data:image/png;base64,..." (RGBA, same size as the display, alpha 0/255)
+  text:   text (HA template, evaluated at publish), fallback (shown on template error / unavailable / unknown), font (registry id, "" = built-in), size (px), color, x, y, w, h (0 = auto),
+          align left|center|right, valign top|middle|bottom, antialias, wrap, line_spacing
+"""
+
+from __future__ import annotations
+
+import base64
+import io
+import re
+import uuid
+from typing import Any
+
+from PIL import Image
+
+from .encoding import MAX_FRAMES, MIN_DURATION_MS
+
+DEFAULT_FALLBACK = "--"
+MAX_UI_FRAMES = min(MAX_FRAMES, 256)
+MAX_LAYERS = 24
+MAX_TEXT = 4000
+MAX_DURATION_MS = 3_600_000
+PNG_PREFIX = "data:image/png;base64,"
+MAX_PNG_B64 = 400_000
+_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+def new_id() -> str:
+    return uuid.uuid4().hex[:12]
+
+
+def _int(v: Any, default: int, lo: int, hi: int) -> int:
+    try:
+        n = int(round(float(v)))
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, n))
+
+
+def _color(v: Any, default: str) -> str:
+    return v.lower() if isinstance(v, str) and _COLOR_RE.match(v) else default
+
+
+def _str(v: Any, default: str, limit: int) -> str:
+    return v[:limit] if isinstance(v, str) else default
+
+
+def _id(v: Any) -> str:
+    return v if isinstance(v, str) and _ID_RE.match(v) else new_id()
+
+
+def _choice(v: Any, choices: tuple[str, ...], default: str) -> str:
+    return v if v in choices else default
+
+
+def _clean_png(v: Any, width: int, height: int) -> str:
+    if not isinstance(v, str) or not v.startswith(PNG_PREFIX) or len(v) > MAX_PNG_B64:
+        return ""
+    try:
+        data = base64.b64decode(v[len(PNG_PREFIX) :], validate=True)
+        with Image.open(io.BytesIO(data)) as im:
+            if im.width > 1024 or im.height > 1024:
+                return ""
+            im.load()
+    except Exception:  # noqa: BLE001 - any decoding problem means "drop the layer content"
+        return ""
+    return v
+
+
+def blank_png(width: int, height: int) -> str:
+    buf = io.BytesIO()
+    Image.new("RGBA", (width, height), (0, 0, 0, 0)).save(buf, "PNG", optimize=True)
+    return PNG_PREFIX + base64.b64encode(buf.getvalue()).decode()
+
+
+def new_pixel_layer(width: int, height: int, name: str = "Pixels") -> dict:
+    return {
+        "id": new_id(),
+        "type": "pixels",
+        "name": name,
+        "visible": True,
+        "png": blank_png(width, height),
+    }
+
+
+def new_text_layer(width: int, text: str = "Hello") -> dict:
+    return {
+        "id": new_id(),
+        "type": "text",
+        "name": "Text",
+        "visible": True,
+        "text": text,
+        "font": "",
+        "size": 12,
+        "color": "#ffffff",
+        "x": 0,
+        "y": 0,
+        "w": width,
+        "h": 0,
+        "align": "left",
+        "valign": "top",
+        "antialias": False,
+        "wrap": True,
+        "line_spacing": 0,
+        "fallback": DEFAULT_FALLBACK,
+    }
+
+
+def new_frame(width: int, height: int, name: str = "Frame") -> dict:
+    return {
+        "id": new_id(),
+        "name": name,
+        "duration_ms": 3000,
+        "background": "#000000",
+        "layers": [new_pixel_layer(width, height)],
+    }
+
+
+def default_playlist(width: int, height: int) -> dict:
+    frame = new_frame(width, height, "Frame 1")
+    frame["layers"].append(new_text_layer(width, "Hello"))
+    return {"version": 1, "frames": [frame]}
+
+
+def normalize_layer(raw: Any, width: int, height: int) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    kind = raw.get("type")
+    base = {
+        "id": _id(raw.get("id")),
+        "type": kind,
+        "name": _str(raw.get("name"), "Layer", 60),
+        "visible": bool(raw.get("visible", True)),
+    }
+    if kind == "pixels":
+        base["png"] = _clean_png(raw.get("png"), width, height) or blank_png(width, height)
+        return base
+    if kind == "text":
+        base.update(
+            text=_str(raw.get("text"), "", MAX_TEXT),
+            font=_str(raw.get("font"), "", 200),
+            size=_int(raw.get("size"), 12, 3, 256),
+            color=_color(raw.get("color"), "#ffffff"),
+            x=_int(raw.get("x"), 0, -2048, 2048),
+            y=_int(raw.get("y"), 0, -2048, 2048),
+            w=_int(raw.get("w"), width, 1, 4096),
+            h=_int(raw.get("h"), 0, 0, 4096),
+            align=_choice(raw.get("align"), ("left", "center", "right"), "left"),
+            valign=_choice(raw.get("valign"), ("top", "middle", "bottom"), "top"),
+            antialias=bool(raw.get("antialias", False)),
+            wrap=bool(raw.get("wrap", True)),
+            line_spacing=_int(raw.get("line_spacing"), 0, -20, 100),
+            fallback=_str(raw.get("fallback"), DEFAULT_FALLBACK, 200),
+        )
+        return base
+    return None
+
+
+def normalize_frame(raw: Any, width: int, height: int) -> dict:
+    raw = raw if isinstance(raw, dict) else {}
+    layers = []
+    seen: set[str] = set()
+    for item in (raw.get("layers") or [])[:MAX_LAYERS]:
+        layer = normalize_layer(item, width, height)
+        if layer is None:
+            continue
+        while layer["id"] in seen:
+            layer["id"] = new_id()
+        seen.add(layer["id"])
+        layers.append(layer)
+    return {
+        "id": _id(raw.get("id")),
+        "name": _str(raw.get("name"), "Frame", 60),
+        "duration_ms": _int(raw.get("duration_ms"), 3000, MIN_DURATION_MS, MAX_DURATION_MS),
+        "background": _color(raw.get("background"), "#000000"),
+        "layers": layers,
+    }
+
+
+def normalize_playlist(raw: Any, width: int, height: int) -> dict:
+    raw = raw if isinstance(raw, dict) else {}
+    frames = []
+    seen: set[str] = set()
+    for item in (raw.get("frames") or [])[:MAX_UI_FRAMES]:
+        frame = normalize_frame(item, width, height)
+        while frame["id"] in seen:
+            frame["id"] = new_id()
+        seen.add(frame["id"])
+        frames.append(frame)
+    if not frames:
+        return default_playlist(width, height)
+    return {"version": 1, "frames": frames}
+
+
+def has_template(text: str) -> bool:
+    return "{{" in text or "{%" in text or "{#" in text
+
+
+_BAD_VALUE = re.compile(r"\b(unavailable|unknown)\b", re.IGNORECASE)
+
+
+def is_bad_value(text: str) -> bool:
+    """A template result that must not be frozen onto the display (entity unavailable/unknown)."""
+    return bool(_BAD_VALUE.search(text))

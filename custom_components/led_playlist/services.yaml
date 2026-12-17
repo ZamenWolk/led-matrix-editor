@@ -1,0 +1,18 @@
+publish:
+  name: Publish playlist
+  description: Render the playlist and send it to the display over MQTT.
+  fields:
+    entry_id:
+      name: Display
+      description: Config entry id of one display. Leave empty to publish all displays.
+      required: false
+      selector:
+        config_entry:
+          integration: led_playlist
+    force:
+      name: Force
+      description: Send even if nothing changed (uses a fresh playlist version so the display accepts it).
+      required: false
+      default: false
+      selector:
+        boolean:

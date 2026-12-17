@@ -1,0 +1,109 @@
+# LED Playlist for Home Assistant
+
+A WYSIWYG editor for a **128x64 HUB75 LED playlist**, published over MQTT as RGB565 to an ESP32.
+It is a custom integration (backend) with a sidebar editor panel and a Lovelace card (frontend).
+
+- Playlist of frames, each with its own **display time**
+- Per frame: **uniform background colour** + ordered **layers**
+  - **Pixel layers**: pencil, eraser, flood fill, colour picker, brush size, undo/redo
+  - **Text layers**: Home Assistant **templates** (`{{ states('sensor.x') }}`, `now()`, `{% if %}`...),
+    font, size, colour, alignment, wrapping, crisp or anti-aliased
+- **Fonts**: download from **Google Fonts** in one click, or copy `.ttf` / `.otf` files into
+  `<config>/led_playlist/fonts/` (sub-folders allowed; optional extra directory in the options)
+- The preview is rendered **by the server and quantised to RGB565**, so what you see is what the panel gets
+- **Templates are frozen when you publish.** Nothing is re-rendered or re-sent when an entity changes: what you
+  published stays on the display until you publish again (button, `led_playlist.publish` service, or an automation)
+- A template that fails, or renders `unavailable` / `unknown`, is replaced by the layer's **fallback** (default `--`)
+  so a bad value is never frozen onto the panel; headless publishes raise a persistent notification about it
+
+## Install
+
+Copy `custom_components/led_playlist` into your HA `config/custom_components/` (or add this repo to HACS as a
+custom repository), restart, then **Settings > Devices & services > Add integration > LED Playlist**.
+The MQTT integration must be configured. An **LED Playlist** entry appears in the sidebar (admins only).
+
+## Settings
+
+| Option | Meaning |
+|---|---|
+| Frame topic | Topic the ESP subscribes to for frames (default `matrice-led/image`; all frames of a playlist go to this one topic) |
+| Version report topic | Where the ESP reports the playlist version it runs: 8 hex digits, or `{"version": ...}` (default `matrice-led/text_sensor/playlist_version/state`) |
+| QoS | MQTT QoS for frame messages (default 1) |
+| Delay between frames | ms to wait between two frame messages, so the ESP can copy each into PSRAM (default 30) |
+| Resend on mismatch | If the display reports a version other than the last published one (e.g. `00000000` after a flash wipe), replay the last published frames, at most once per 2 minutes |
+| Extra font directory | Optional, must be listed in `allowlist_external_dirs` |
+
+Resends replay the frames **exactly as last published** (stored in `.storage`, so this also works after a Home Assistant
+restart); they never re-evaluate templates. Nothing is published at startup.
+
+**Refreshing on a schedule** is an automation, e.g. every morning (the publish is skipped when the result is unchanged):
+
+```yaml
+automation:
+  - alias: Refresh LED playlist
+    triggers: [{ trigger: time, at: "04:00:00" }]
+    actions: [{ action: led_playlist.publish }]
+```
+
+Frames are **not retained**: all frames share one topic, so a retained message could only ever hold the last one.
+The firmware keeps the playlist in flash, and HA re-sends when the version report says it is out of sync.
+
+## Wire format (matches the firmware's `hub75_playlist.h`)
+
+One MQTT message per frame, 20-byte big-endian header, then pixels row by row from the top-left:
+
+```
+0  u8  format = 1          10 u16 count
+1  u8  encoding 0 raw / 1 RLE  12 u32 display time (ms)
+2  u16 flags = 0          16 u16 width
+4  u32 playlist version   18 u16 height
+8  u16 frame index
+```
+
+Pixels are big-endian RGB565 (raw), or PackBits over 16-bit pixels (RLE); whichever is smaller is sent.
+The playlist version is a CRC of the content (never 0), so an unchanged playlist is never re-sent, and an
+identical resend is ignored by the display. `led_playlist.publish` with `force: true` salts the version.
+
+## Lovelace card
+
+Loaded automatically on every dashboard (no resource to add).
+
+```yaml
+type: custom:led-playlist-card
+title: Hall display        # optional
+entry_id: 01ABC...         # optional, defaults to the first display
+source: published          # published = what the display shows (frozen), draft = saved playlist, templates as of now
+led: true                  # round LEDs (false = flat pixels)
+refresh: 30                # seconds between reloads
+show_publish: false        # admin-only Publish button
+```
+
+## Service
+
+`led_playlist.publish` (`entry_id` optional, `force` optional): evaluate the templates now, render and send.
+Skipped when the result is identical to what is already published; `force: true` sends anyway with a fresh version.
+
+## Editor tips
+
+- Keys: `P` pencil, `E` eraser, `F` fill, `I` picker, `V` move text (arrow keys nudge, Shift = 8 px), `Ctrl+Z / Ctrl+Y`, `Ctrl+S`
+- Fill acts on the active layer; tick "fill all layers" to fill what you see
+- **Save** stores the playlist; **Save & publish** also sends it (Shift+click forces a new version)
+- The editor preview evaluates templates with the current entity states; the card shows what is actually on the display
+- Pixel fonts (Press Start 2P, Silkscreen, VT323, Pixelify Sans) at their native size with *Anti-aliased* off look best on a 64 px panel
+
+## Limits and notes
+
+- Playlist size is bounded by the device: 1024 frames in firmware, 256 in the editor, plus the flash partition
+- A non-admin user can see the card preview (stored templates only) but cannot edit or publish
+- Colour: truncating RGB565 packing, expanded in the preview exactly like the firmware (`(v<<3)|(v>>2)`); no gamma correction
+- `.bdf` / `.pcf` bitmap fonts are not supported, TrueType pixel fonts are
+
+## Development
+
+```
+uv venv .venv-test --python 3.13 && uv pip install --python .venv-test pytest pillow aiohttp jinja2 paho-mqtt
+.venv-test/bin/python -m pytest tests               # encoder, RLE, renderer, model, fonts
+.venv-test/bin/python dev/server.py 8765            # UI against the real renderer, no HA needed
+dev/e2e/up.sh && .venv-test/bin/python dev/e2e/e2e.py   # real HA + Mosquitto in Docker, ESP simulated
+dev/e2e/down.sh
+```
