@@ -4,6 +4,7 @@
 
 const WS = "led_playlist/";
 const SCALE = 8; // internal canvas pixels per LED
+const SIDE_BY_SIDE = "(max-width:900px) and (max-height:500px) and (orientation:landscape)"; // same query as in the CSS
 const uid = () => Math.random().toString(36).slice(2, 14);
 const esc = (s) =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -219,7 +220,9 @@ class LedPlaylistPanel extends HTMLElement {
       #stage { overflow:auto; padding:10px 14px; display:flex; flex-direction:column; gap:8px; align-items:flex-start; }
       .toolbar { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
       .toolbar .sep { width:1px; align-self:stretch; background:var(--divider-color); margin:0 4px; }
+      #cvBox { width:100%; }
       #cv { background:#000; border-radius:6px; box-shadow:0 1px 6px rgba(0,0,0,.4); touch-action:none; cursor:crosshair; max-width:100%; }
+      .narrow-only, .short { display:none; }
       .swatches { display:flex; flex-wrap:wrap; gap:3px; max-width:340px; }
       .sw { width:18px; height:18px; border:1px solid var(--divider-color); border-radius:3px; cursor:pointer; padding:0; }
       input[type=color] { width:36px; height:30px; padding:1px; border:1px solid var(--divider-color); border-radius:6px; background:none; }
@@ -243,7 +246,67 @@ class LedPlaylistPanel extends HTMLElement {
       dialog { border:1px solid var(--divider-color); border-radius:12px; background:var(--card-background-color); color:var(--primary-text-color); width:min(560px,92vw); }
       dialog::backdrop { background:rgba(0,0,0,.45); }
       table { width:100%; border-collapse:collapse; font-size:13px; } td, th { text-align:left; padding:3px 6px; border-bottom:1px solid var(--divider-color); }
-      @media (max-width:900px) { main { grid-template-columns:1fr; grid-auto-rows:auto; overflow:auto; } #framesCol, #props { border:0; } .frames-list { flex-direction:row !important; } .frame { min-width:130px; } }
+      /* Tablets and phones: one column. The preview stays pinned at the top while the rest scrolls underneath,
+         so what you edit is always in view. */
+      @media (max-width:900px) {
+        main { display:flex; flex-direction:column; overflow:auto; overscroll-behavior:contain; }
+        main > *, #stage > * { flex:none; }
+        #stage { display:contents; }
+        #cvBox { order:0; position:sticky; top:0; z-index:5; overflow:auto; max-height:46vh; padding:6px 8px; background:var(--primary-background-color); border-bottom:1px solid var(--divider-color); }
+        #cv { border-radius:4px; }
+        #tools { order:1; padding:8px 8px 2px; }
+        #swatches { order:2; padding:4px 8px; max-width:none; }
+        #coord { order:3; padding:0 8px; }
+        #stage > .hint:last-child { display:none; }
+        #framesCol { order:4; border:0; border-top:1px solid var(--divider-color); }
+        #props { order:5; border:0; border-top:1px solid var(--divider-color); overflow:visible; }
+        aside { overflow:visible; }
+        .frames-list { flex-direction:row !important; overflow-x:auto; padding-bottom:4px; }
+        .frame { min-width:130px; }
+        .narrow-only { display:inline-block; }
+        #tools label.row:first-of-type { flex:1 1 100% !important; }
+        #tools #brush { flex:1; width:auto !important; }
+        dialog { max-height:90vh; overflow:auto; }
+      }
+      @media (max-width:700px), (max-height:500px) {
+        /* compact header: the selects share the width, undo / redo and publish get short labels */
+        header { gap:6px; padding:6px 8px; }
+        header .title, #status:empty, header .grow { display:none; }
+        #display, #plsel { order:1; flex:1 1 calc(50% - 40px); min-width:0; }
+        header > button { order:2; }
+        #plBtn { margin-right:auto; }
+        #status { order:3; flex:0 1 140px; }
+        .wide { display:none; } .short { display:inline; }
+      }
+      @media (max-width:700px) {
+        #status { flex:1 0 100%; max-width:none; } /* its own row under the buttons */
+      }
+      /* Phone held sideways: the preview and tools stay pinned on the left, frames and properties scroll on the right. */
+      @media ${SIDE_BY_SIDE} {
+        main { display:grid; grid-template-columns:minmax(0,1.15fr) minmax(0,1fr); grid-template-rows:auto 1fr; overflow:auto; align-items:start; }
+        #stage { display:flex; grid-column:1; grid-row:1 / span 2; position:sticky; top:0; max-height:calc(100vh - var(--hdr, 100px)); overflow:auto; padding:0; gap:0; }
+        #cvBox { order:-1; position:static; max-height:none; border-bottom:0; }
+        #tools, #swatches, #coord { order:initial; }
+        #framesCol { grid-column:2; grid-row:1; order:initial; border-top:0; }
+        #props { grid-column:2; grid-row:2; order:initial; border-top:0; }
+        .frames-list { flex-wrap:nowrap; }
+      }
+      /* Touch: bigger targets, and 16px text in fields so iOS does not zoom the page when one is focused. */
+      @media (max-width:900px), (pointer:coarse) {
+        button, select, input[type=text], input[type=number] { min-height:40px; }
+        input, select, textarea { font-size:16px; }
+        button { padding:6px 12px; }
+        input[type=color] { width:44px; height:40px; }
+        input[type=checkbox] { width:22px; height:22px; }
+        input[type=range] { height:32px; }
+        .sw { width:30px; height:30px; }
+        .swatches { gap:6px; }
+        .layer { padding:4px 6px; }
+        .layer button { min-height:34px; min-width:36px; padding:2px 8px; font-size:14px; }
+        .chips button { min-height:32px; font-size:13px; }
+        .rc input[type=color] { width:44px; height:36px; }
+        #cv { cursor:default; }
+      }
     </style>
     <div class="app">
       <header>
@@ -254,10 +317,10 @@ class LedPlaylistPanel extends HTMLElement {
         <button id="plBtn" title="Create, rename, duplicate or delete playlists">Playlists…</button>
         <span class="grow"></span>
         <span id="status"></span>
-        <button id="undo" title="Undo (Ctrl+Z)">Undo</button>
-        <button id="redo" title="Redo (Ctrl+Y)">Redo</button>
+        <button id="undo" title="Undo (Ctrl+Z)"><span class="wide">Undo</span><span class="short">&#8630;</span></button>
+        <button id="redo" title="Redo (Ctrl+Y)"><span class="wide">Redo</span><span class="short">&#8631;</span></button>
         <button id="save">Save</button>
-        <button id="publish" class="primary" title="Save, render and send to the display over MQTT">Save &amp; publish</button>
+        <button id="publish" class="primary" title="Save, render and send to the display over MQTT"><span class="wide">Save &amp; publish</span><span class="short">Publish</span></button>
       </header>
       <main>
         <aside id="framesCol">
@@ -277,6 +340,7 @@ class LedPlaylistPanel extends HTMLElement {
             <button data-tool="fill" title="Fill region (F)">Fill</button>
             <button data-tool="picker" title="Pick colour (I)">Pick</button>
             <button data-tool="move" title="Select / move text layers (V, arrows nudge)">Move text</button>
+            <button data-tool="pan" class="narrow-only" title="Scroll a zoomed preview with one finger">Pan</button>
             <span class="sep"></span>
             <label class="row" style="gap:4px;flex:0;flex-wrap:nowrap;white-space:nowrap;align-items:center">Brush <input type="range" id="brush" min="1" max="32" step="1" value="1" style="width:110px"><input type="number" id="brushNum" min="1" max="32" step="1" value="1" style="width:58px"></label>
             <input type="color" id="color" value="#ffffff" title="Paint colour">
@@ -287,7 +351,7 @@ class LedPlaylistPanel extends HTMLElement {
             <select id="zoom" title="Preview size"><option value="fit">Fit</option><option value="512">x4</option><option value="768">x6</option><option value="1024">x8</option><option value="1280">x10</option></select>
           </div>
           <div class="swatches" id="swatches"></div>
-          <canvas id="cv"></canvas>
+          <div id="cvBox"><canvas id="cv"></canvas></div>
           <div class="hint" id="coord">&nbsp;</div>
           <div class="hint">Preview is rendered by the server and quantised to RGB565, exactly what is sent to the panel.</div>
         </section>
@@ -303,6 +367,9 @@ class LedPlaylistPanel extends HTMLElement {
       <dialog id="plDlg"></dialog>
       <datalist id="ents"></datalist>
     </div>`;
+    // the side-by-side layout sizes its left column from the height the header ends up with
+    const hdr = this.shadowRoot.querySelector("header");
+    if (typeof ResizeObserver === "function") new ResizeObserver(() => this.style.setProperty("--hdr", hdr.offsetHeight + "px")).observe(hdr);
     this._menu = this.shadowRoot.querySelector("ha-menu-button");
     if (this._menu) { this._menu.hass = this._hass; this._menu.narrow = this._narrow; }
     this._bind();
@@ -348,6 +415,7 @@ class LedPlaylistPanel extends HTMLElement {
     $("ledToggle").onclick = () => { this.led = !this.led; this._paint(); this._syncToolbar(); };
     $("gridToggle").onclick = () => { this.grid = !this.grid; if (this.grid) this.led = false; this._paint(); this._syncToolbar(); };
     $("zoom").onchange = (e) => { this.zoom = e.target.value; this._applyZoom(); };
+    for (const q of ["(max-width:900px)", SIDE_BY_SIDE]) window.matchMedia(q).addEventListener("change", () => this._applyZoom()); // rotate / resize
     $("swatches").addEventListener("click", (e) => { const s = e.target.closest("[data-c]"); if (s) this._setColor(s.dataset.c, true); });
     $("frames").addEventListener("click", (e) => { const f = e.target.closest("[data-i]"); if (f) this._selectFrame(Number(f.dataset.i)); });
     this._bindDrag();
@@ -360,7 +428,12 @@ class LedPlaylistPanel extends HTMLElement {
   }
 
   /* ------------------------------------------------------------- toolbar */
-  _setTool(t) { this.tool = t; this._syncToolbar(); this._paint(); }
+  _setTool(t) {
+    this.tool = t;
+    // "pan" hands one-finger drags to the browser, so a zoomed preview can be scrolled; every other tool keeps them
+    this.$("cv").style.touchAction = t === "pan" ? "pan-x pan-y" : "none";
+    this._syncToolbar(); this._paint();
+  }
   _syncToolbar() {
     this.shadowRoot.querySelectorAll("[data-tool]").forEach((b) => b.classList.toggle("active", b.dataset.tool === this.tool));
     this.$("ledToggle").classList.toggle("active", this.led);
@@ -387,7 +460,10 @@ class LedPlaylistPanel extends HTMLElement {
   }
   _applyZoom() {
     const cv = this.$("cv");
-    if (this.zoom === "fit") { cv.style.width = "100%"; cv.style.maxWidth = "1100px"; }
+    // stacked layout: fit the preview to the width and to ~45% of the height, so it never hides the rest
+    const stacked = window.matchMedia("(max-width:900px)").matches;
+    const sideBySide = window.matchMedia(SIDE_BY_SIDE).matches; // phone held sideways: the preview has its own column
+    if (this.zoom === "fit") { cv.style.width = stacked && !sideBySide ? `min(100%, ${(44 * this.w / this.h).toFixed(1)}vh)` : "100%"; cv.style.maxWidth = "1100px"; }
     else { cv.style.width = this.zoom + "px"; cv.style.maxWidth = "none"; }
     cv.style.aspectRatio = `${this.w} / ${this.h}`;
   }
@@ -1013,7 +1089,7 @@ class LedPlaylistPanel extends HTMLElement {
     const cv = this.$("cv");
     let drag = null;
     cv.addEventListener("pointerdown", (e) => {
-      if (e.button !== 0 || !this.frame) return;
+      if (e.button !== 0 || !this.frame || this.tool === "pan") return;
       cv.setPointerCapture(e.pointerId);
       const [x, y] = this._pos(e);
       if (this.tool === "picker") {
