@@ -648,6 +648,18 @@ def test_normalize_image_fit_fields():
     assert old["fit"] == "scale" and old["scale"] == 4 and old["resize"] == "crisp"  # layers saved before this feature
 
 
+def test_image_layer_far_from_origin_is_visible(reg, tmp_path):
+    # the layer canvas must be as big as the display, not as big as the image
+    st = _store(tmp_path)
+    st.install_folder(PKG_DIR / "icons" / "weather", "weather")
+    sun = imglib.hex_to_rgb(imglib.WEATHER_ROLES["sun"])
+    img, boxes = renderer.render_frame(_image_frame(x=90, y=40), {}, reg, SIZE, st)
+    assert list(boxes.values()) == [[90, 40, 16, 16]]
+    xs = [i % W for i, px in enumerate(img.get_flattened_data()) if px == sun]
+    ys = [i // W for i, px in enumerate(img.get_flattened_data()) if px == sun]
+    assert xs and 90 <= min(xs) and max(xs) < 106 and 40 <= min(ys) and max(ys) < 56
+
+
 def test_image_layer_fit_width_and_fractional_scale(reg, tmp_path):
     st = _store(tmp_path)
     st.install_folder(PKG_DIR / "icons" / "weather", "weather")
