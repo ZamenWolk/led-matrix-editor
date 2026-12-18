@@ -223,6 +223,9 @@ class LedPlaylistPanel extends HTMLElement {
       #cvBox { width:100%; }
       #cv { background:#000; border-radius:6px; box-shadow:0 1px 6px rgba(0,0,0,.4); touch-action:none; cursor:crosshair; max-width:100%; }
       .narrow-only, .short { display:none; }
+      /* "-" / "+" around number fields, for touch (added by _bindSteppers); invisible on a desktop, where the field has its own spinner */
+      .stepper { display:contents; }
+      .stepper .st { display:none; }
       .swatches { display:flex; flex-wrap:wrap; gap:3px; max-width:340px; }
       .sw { width:18px; height:18px; border:1px solid var(--divider-color); border-radius:3px; cursor:pointer; padding:0; }
       input[type=color] { width:36px; height:30px; padding:1px; border:1px solid var(--divider-color); border-radius:6px; background:none; }
@@ -306,6 +309,14 @@ class LedPlaylistPanel extends HTMLElement {
         .chips button { min-height:32px; font-size:13px; }
         .rc input[type=color] { width:44px; height:36px; }
         #cv { cursor:default; }
+        .stepper { display:flex; align-items:stretch; width:100%; }
+        .stepper input[type=number] { flex:1 1 auto; width:auto; min-width:0; text-align:center; border-radius:0; padding-left:2px; padding-right:2px; -moz-appearance:textfield; }
+        .stepper input[type=number]::-webkit-inner-spin-button, .stepper input[type=number]::-webkit-outer-spin-button { -webkit-appearance:none; margin:0; }
+        .stepper .st { display:flex; align-items:center; justify-content:center; flex:0 0 38px; border:1px solid var(--divider-color); background:var(--secondary-background-color,#eee); font-size:22px; line-height:1; user-select:none; -webkit-user-select:none; cursor:pointer; touch-action:none; }
+        .stepper .st:first-child { border-radius:6px 0 0 6px; border-right:0; }
+        .stepper .st:last-child { border-radius:0 6px 6px 0; border-left:0; }
+        .stepper .st:active { background:var(--primary-color); color:var(--text-primary-color,#fff); }
+        .row label.hasst { min-width:128px; }
       }
     </style>
     <div class="app">
@@ -414,6 +425,7 @@ class LedPlaylistPanel extends HTMLElement {
     $("color").onchange = (e) => this._setColor(e.target.value, true);
     $("ledToggle").onclick = () => { this.led = !this.led; this._paint(); this._syncToolbar(); };
     $("gridToggle").onclick = () => { this.grid = !this.grid; if (this.grid) this.led = false; this._paint(); this._syncToolbar(); };
+    this._bindSteppers();
     $("zoom").onchange = (e) => { this.zoom = e.target.value; this._applyZoom(); };
     for (const q of ["(max-width:900px)", SIDE_BY_SIDE]) window.matchMedia(q).addEventListener("change", () => this._applyZoom()); // rotate / resize
     $("swatches").addEventListener("click", (e) => { const s = e.target.closest("[data-c]"); if (s) this._setColor(s.dataset.c, true); });
@@ -428,6 +440,56 @@ class LedPlaylistPanel extends HTMLElement {
   }
 
   /* ------------------------------------------------------------- toolbar */
+  /** "-" / "+" buttons around every number field of the panel, so a value can be tweaked without the keyboard
+   *  (which also shifts the preview). Hold to repeat, faster the longer you hold. Shown on touch / narrow screens only. */
+  _bindSteppers() {
+    const root = this.shadowRoot;
+    const enhance = () => {
+      root.querySelectorAll("input[type=number]:not([data-st]):not([id])").forEach((inp) => {
+        inp.dataset.st = "1";
+        const wrap = document.createElement("span");
+        wrap.className = "stepper";
+        const btn = (dir) => {
+          const b = document.createElement("span");
+          b.className = "st"; b.dataset.dir = dir; b.setAttribute("role", "button");
+          b.setAttribute("aria-label", dir < 0 ? "Decrease" : "Increase");
+          b.textContent = dir < 0 ? "\u2212" : "+";
+          return b;
+        };
+        inp.replaceWith(wrap);
+        wrap.append(btn(-1), inp, btn(1));
+        inp.closest("label")?.classList.add("hasst");
+      });
+    };
+    new MutationObserver(enhance).observe(root.querySelector(".app"), { childList: true, subtree: true });
+    enhance();
+    const nudge = (inp, dir, mult) => {
+      const step = parseFloat(inp.step) || 1;
+      const decimals = (String(step).split(".")[1] || "").length;
+      const min = inp.min !== "" ? Number(inp.min) : -Infinity, max = inp.max !== "" ? Number(inp.max) : Infinity;
+      let v = Number.isNaN(inp.valueAsNumber) ? (Number.isFinite(min) ? min : 0) : inp.valueAsNumber;
+      v = clamp(v + dir * step * mult, min, max);
+      inp.value = v.toFixed(decimals);
+      inp.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    let timer = null;
+    const stop = () => { clearTimeout(timer); timer = null; };
+    root.addEventListener("pointerdown", (e) => {
+      const b = e.target.closest?.(".st");
+      if (!b) return;
+      e.preventDefault();
+      const inp = b.parentElement.querySelector("input");
+      const dir = Number(b.dataset.dir);
+      let ticks = 0;
+      stop();
+      nudge(inp, dir, 1);
+      const loop = () => { ticks++; nudge(inp, dir, ticks > 30 ? 20 : ticks > 12 ? 5 : 1); timer = setTimeout(loop, 90); };
+      timer = setTimeout(loop, 400);
+    });
+    for (const t of ["pointerup", "pointercancel"]) window.addEventListener(t, stop);
+    // a tap inside a <label> would otherwise focus its field, and open the keyboard
+    root.addEventListener("click", (e) => { if (e.target.closest?.(".st")) e.preventDefault(); });
+  }
   _setTool(t) {
     this.tool = t;
     // "pan" hands one-finger drags to the browser, so a zoomed preview can be scrolled; every other tool keeps them

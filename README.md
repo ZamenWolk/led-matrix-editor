@@ -214,6 +214,9 @@ undo / redo / save / publish).
 - Painting with a finger on the default *Fit* preview is imprecise (each LED is about 3 px). Pick **x4** or **x6** in the
   size list to zoom; the preview then scrolls inside its box. The **Pan** tool lets one finger scroll it, any other tool
   paints or drags.
+- Every number field has **−** and **+** buttons on touch screens, so a value can be tweaked without opening the
+  keyboard (which also pushes the preview around). Tap for one step, hold to repeat; the longer you hold, the faster it
+  goes (x5, then x20). Tapping the number itself still opens the keyboard for typing an exact value.
 - The **Move text** tool drags text, image and icon layers by touch; the X / Y fields give exact positions (there are no
   arrow keys on a phone).
 - A phone held sideways (under 500 px high) puts the preview and tools in a pinned left column and frames and
