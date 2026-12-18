@@ -204,6 +204,21 @@ Safety: paths are confined to the images folder (no `..`, absolute paths, or sym
 - The editor preview evaluates templates with the current entity states; the card shows what is actually on the display
 - Pixel fonts (Press Start 2P, Silkscreen, VT323, Pixelify Sans) at their native size with *Anti-aliased* off look best on a 64 px panel
 
+## On a phone or tablet
+
+Below 900 px wide the editor switches to one column. The **preview stays pinned at the top** while the tools, frames
+and properties scroll underneath, so you always see what you are changing. Buttons and fields are larger, and text
+fields use 16 px type so iOS does not zoom in when you tap one. The header has two rows (selects, then playlists /
+undo / redo / save / publish).
+
+- Painting with a finger on the default *Fit* preview is imprecise (each LED is about 3 px). Pick **x4** or **x6** in the
+  size list to zoom; the preview then scrolls inside its box. The **Pan** tool lets one finger scroll it, any other tool
+  paints or drags.
+- The **Move text** tool drags text, image and icon layers by touch; the X / Y fields give exact positions (there are no
+  arrow keys on a phone).
+- A phone held sideways (under 500 px high) puts the preview and tools in a pinned left column and frames and
+  properties on the right.
+
 ## Limits and notes
 
 - Playlist size is bounded by the device: 1024 frames in firmware, 256 in the editor, plus the flash partition
