@@ -56,7 +56,6 @@ def async_register_websocket(hass: HomeAssistant) -> None:
         ws_font_google,
         ws_images,
         ws_image_palette,
-        ws_image_upload,
         ws_install_weather_icons,
         ws_icon_search,
     ):
@@ -339,27 +338,6 @@ async def ws_image_palette(hass: HomeAssistant, connection, msg: dict) -> None:
     if (display := _display(hass, connection, msg)) is None:
         return
     connection.send_result(msg["id"], {"palette": await display.async_image_palette(msg["path"])})
-
-
-@websocket_api.websocket_command(
-    {
-        vol.Required("type"): "led_playlist/image_upload",
-        vol.Required("entry_id"): str,
-        vol.Required("name"): str,
-        vol.Required("data"): str,
-    }
-)
-@websocket_api.require_admin
-@websocket_api.async_response
-async def ws_image_upload(hass: HomeAssistant, connection, msg: dict) -> None:
-    if (display := _display(hass, connection, msg)) is None:
-        return
-    try:
-        images = await display.async_upload_image(msg["name"], msg["data"])
-    except ValueError as err:
-        connection.send_error(msg["id"], "upload_failed", str(err))
-        return
-    connection.send_result(msg["id"], {"images": images})
 
 
 @websocket_api.websocket_command(

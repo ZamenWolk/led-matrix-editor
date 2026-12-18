@@ -170,6 +170,13 @@ wider than others) or **Smooth** (blends colours, best for shrinking logos and p
 hard). Sizes are limited to 1024 px per side. Recolouring happens on the original image, before resizing, so it keeps
 working with both modes; Smooth adds in-between colours, so use a higher tolerance if you recolour a resized photo.
 
+**Photos.** You can upload phone photos: up to **15 MB and 50 megapixels** (JPEG, PNG, GIF, BMP, WebP; not HEIC,
+so set the phone's camera or share option to "most compatible" / JPEG). The uploaded file is kept as it is, but
+when it is drawn it is shrunk to at most 1024 px on its long side, so a 12 MP photo costs the same as a small one. The
+phone's rotation flag (EXIF) is honoured, so portrait photos stand upright. When you pick an image bigger than the
+display in the file list, the layer is set to fit inside the display with Smooth resizing. A photo has no colour list
+to recolour, but *Add source colour* still works.
+
 **Recolouring.** The Colours section lists every colour found in the image. Change the colour next to a row and every
 pixel within *Tolerance* (RGB distance, default 40) of that source colour takes the new colour; edge pixels snap to the
 *nearest* source colour, so the parts of an icon stay separate. This works best on flat-colour pixel art.
@@ -187,7 +194,7 @@ overwritten by the installer, except untouched copies of an older bundled versio
 with the same naming. The icons are drawn as pixel grids in `tools/make_weather_icons.py`.
 
 Safety: paths are confined to the images folder (no `..`, absolute paths, or symlink escapes), uploads are limited to
-1 MB and 512x512, and an image that is missing or unreadable never blocks a publish.
+15 MB and 50 megapixels (a signed-in admin uploads over `POST /api/led_playlist/image_upload/<entry_id>`), and an image that is missing or unreadable never blocks a publish.
 
 ## Editor tips
 

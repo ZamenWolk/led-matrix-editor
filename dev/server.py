@@ -192,10 +192,6 @@ async def handle_ws(request):
             res = {"images": images.list(), "images_dir": str(IMAGES_DIR)}
         elif t == "image_palette":
             res = {"palette": images.palette(msg["path"])}
-        elif t == "image_upload":
-            import base64
-            images.save_upload(msg["name"], base64.b64decode(msg["data"]))
-            res = {"images": images.list()}
         elif t == "install_weather_icons":
             n, u = images.install_folder(PKG_DIR / "icons" / "weather", "weather")
             res = {"installed": n, "updated": u, "images": images.list()}
@@ -211,6 +207,15 @@ async def handle_ws(request):
         return web.json_response({"error": {"code": "dev_error", "message": str(err)}})
 
 
+async def image_upload(request):
+    """Stand-in for the HA view: the raw file in the body, the name in the query."""
+    try:
+        images.save_upload(request.query.get("name", ""), await request.read())
+    except ValueError as err:
+        return web.json_response({"message": str(err)}, status=400)
+    return web.json_response({"images": images.list()})
+
+
 async def last(request):
     return web.json_response([encoding.parse_message(m) | {"raw565": len(m)} for m in last_messages])
 
@@ -223,7 +228,7 @@ INDEX = """<!doctype html><meta charset=utf-8><title>dev</title>
 const send = (msg) => fetch('/ws',{method:'POST',body:JSON.stringify(msg)}).then(r=>r.json()).then(j=>j.error?Promise.reject(j.error):j.result);
 const el = document.querySelector('led-playlist-panel');
 await customElements.whenDefined('led-playlist-panel');
-el.hass = {connection:{sendMessagePromise:send}, states:%STATES%, user:{is_admin:true}};
+el.hass = {connection:{sendMessagePromise:send}, states:%STATES%, user:{is_admin:true}, fetchWithAuth:(u,i)=>fetch(u,i)};
 </script>"""
 CARD = """<!doctype html><meta charset=utf-8><title>card</title>
 <style>body{margin:20px;max-width:520px;background:#fafafa;--primary-color:#03a9f4;--primary-text-color:#212121;--secondary-text-color:#727272;--divider-color:#ddd;--card-background-color:#fff;--secondary-background-color:#f0f0f0}ha-card{display:block;background:#fff;border-radius:12px;box-shadow:0 1px 4px #0003}</style>
@@ -241,6 +246,7 @@ def main():
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 8123
     app = web.Application(client_max_size=16 * 1024 * 1024)
     app.router.add_post("/ws", handle_ws)
+    app.router.add_post("/api/led_playlist/image_upload/{entry}", image_upload)
     app.router.add_get("/last", last)
     app.router.add_get("/", lambda r: web.Response(text=INDEX.replace("%STATES%", json.dumps({k: {} for k in STATES})), content_type="text/html"))
     app.router.add_get("/card", lambda r: web.Response(text=CARD, content_type="text/html"))

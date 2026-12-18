@@ -285,10 +285,29 @@ async def main() -> int:
         check("images listed (16, 16x16)", r["success"] and len(r["result"]["images"]) == 16 and all(i["w"] == 16 for i in r["result"]["images"]))
         r = await w.call(type="led_playlist/image_palette", entry_id=entry_id, path="weather/rainy.png")
         check("palette of rainy = cloud + rain", r["success"] and set(r["result"]["palette"]) == {"#b4bec8", "#2878ff"}, str(r)[:200])
-        r = await w.call(type="led_playlist/image_upload", entry_id=entry_id, name="../evil.png", data="aGk=")
-        check("upload with path traversal is rejected", not r["success"])
-        r = await w.call(type="led_playlist/image_upload", entry_id=entry_id, name="x.png", data="aGk=")
-        check("upload of a non-image is rejected", not r["success"])
+        up = f"{HA}/api/led_playlist/image_upload/{entry_id}"
+        async with http.post(up, params={"name": "../evil.png"}, data=b"hi", headers=hdr) as r:
+            check("upload with path traversal is rejected", r.status == 400, str(r.status))
+        async with http.post(up, params={"name": "x.png"}, data=b"hi", headers=hdr) as r:
+            check("upload of a non-image is rejected", r.status == 400, str(r.status))
+        async with http.post(up, params={"name": "x.png"}, data=b"hi") as r:
+            check("upload without a login is refused", r.status == 401, str(r.status))
+        async with http.post(up, params={"name": "big.png"}, data=b"\0" * 16_000_000, headers=hdr) as r:
+            check("upload over 15 MB is rejected", r.status == 400 and "too large" in (await r.text()), str(r.status))
+        # a phone-style photo: 4032x3024, ~9 MB, stored sideways with an EXIF rotation flag
+        import io
+        from PIL import Image as PILImage
+        photo = PILImage.effect_noise((4032, 3024), 60).convert("RGB")
+        exif = PILImage.Exif()
+        exif[0x0112] = 6
+        buf = io.BytesIO()
+        photo.save(buf, "JPEG", quality=92, exif=exif)
+        async with http.post(up, params={"name": "phone/IMG_1.jpg"}, data=buf.getvalue(), headers=hdr) as r:
+            body = await r.json()
+            check("a 9 MB phone photo uploads over HTTP", r.status == 200 and len(buf.getvalue()) > 5_000_000, f"{r.status} {len(buf.getvalue())}")
+        check("the photo is listed upright (3024x4032)", {"id": "phone/IMG_1.jpg", "w": 3024, "h": 4032} in body["images"], str(body)[:200])
+        r = await w.call(type="led_playlist/images", entry_id=entry_id)
+        check("images listed after the upload (16 icons + the photo)", r["success"] and len(r["result"]["images"]) == 17)
 
         await set_state("weather.e2e", "sunny")
         playlist = (await w.call(type="led_playlist/get", entry_id=entry_id))["result"]["playlist"]
@@ -303,6 +322,15 @@ async def main() -> int:
         sl.update(fit="width", w=32, resize="smooth", scale=2.5)
         r = await w.call(type="led_playlist/render_frame", entry_id=entry_id, frame=sized)
         check("image fit=width 32 px, smooth: drawn 32x32", r["success"] and r["result"]["boxes"].get(img["id"], [0, 0, 0, 0])[2:] == [32, 32], str(r)[:300])
+        # the uploaded phone photo, fitted to the display height: upright (3:4 portrait) and quick to draw
+        ph = model.new_image_layer("phone/IMG_1.jpg")
+        ph.update(fit="height", h=64, resize="smooth")
+        photo_frame = json.loads(json.dumps(playlist["frames"][1]))
+        photo_frame["layers"] = [ph]
+        t_photo = time.time()
+        r = await w.call(type="led_playlist/render_frame", entry_id=entry_id, frame=photo_frame)
+        check("phone photo draws 48x64 (portrait, EXIF turned)", r["success"] and r["result"]["boxes"].get(ph["id"]) == [0, 0, 48, 64], str(r)[:300])
+        check("phone photo renders in under 5 s", time.time() - t_photo < 5, f"{time.time() - t_photo:.1f}s")
         sl.update(fit="scale", scale=1.5, resize="crisp")
         r = await w.call(type="led_playlist/render_frame", entry_id=entry_id, frame=sized)
         check("image fractional scale 1.5: drawn 24x24", r["success"] and r["result"]["boxes"].get(img["id"], [0, 0, 0, 0])[2:] == [24, 24], str(r)[:300])
