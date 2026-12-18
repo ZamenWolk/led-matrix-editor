@@ -762,7 +762,7 @@ class LedPlaylistPanel extends HTMLElement {
         <span class="nm2">${role ? esc(role) + " " : ""}<span class="hint">${src}</span></span>
         <span>&rarr;</span><input type="color" data-src="${src}" value="${tgt}">
         <button data-act="resetSrc" data-src="${src}" title="Back to the original colour">&#8634;</button></div>`;
-    }).join("") || `<div class="hint">No colours found (is the file path valid?).</div>`;
+    }).join("") || `<div class="hint">No colours to list: the file is missing, or it is a photo with too many colours (Add source colour still works).</div>`;
   }
   _bindProps() {
     const props = this.$("props");
@@ -782,10 +782,19 @@ class LedPlaylistPanel extends HTMLElement {
         const l = this.layer;
         if (!l || !t.value) return;
         const k = t.dataset.pick;
-        this._mutate(`pick:${l.id}:${k}`, () => { l[k] = t.value; }, { immediate: true });
+        const pic = this.images.find((i) => i.id === t.value);
+        this._mutate(`pick:${l.id}:${k}`, () => {
+          l[k] = t.value;
+          // a picture bigger than the display (a photo): fit it inside instead of showing its top-left corner at full size
+          if (k === "path" && l.type === "image" && pic && l.fit === "scale" && l.scale === 1 && (pic.w > this.w || pic.h > this.h)) {
+            if (pic.w / pic.h > this.w / this.h) { l.fit = "width"; l.w = this.w; } else { l.fit = "height"; l.h = this.h; }
+            l.resize = "smooth";
+          }
+        }, { immediate: true });
         const inp = this.shadowRoot.querySelector(`#layerProps [data-k="${k}"]`);
         if (inp) inp.value = t.value;
         t.value = "";
+        if (k === "path" && l.type === "image") this._renderImageProps(l);
         return;
       }
       const scope = t.dataset?.scope;
@@ -1218,7 +1227,8 @@ class LedPlaylistPanel extends HTMLElement {
         <div class="sec"><h4>Upload</h4>
           <div class="row"><input type="file" id="imgFile" accept="image/png,image/gif,image/jpeg,image/bmp,image/webp">
           <label style="flex:2">Save as<input type="text" id="imgName" placeholder="icons/logo.png"></label><button class="primary" id="imgUp">Upload</button></div>
-          <div class="hint">Small images (up to 512x512, 1 MB). PNG with flat colours and no anti-aliasing recolours best.</div></div>
+          <div class="hint">Up to 15 MB and 50 megapixels, so phone photos work (the original is kept; it is shrunk to at most 1024 px when drawn).
+            PNG with flat colours and no anti-aliasing recolours best. For a photo, set the image layer's fit to Width or Height.</div></div>
         <div class="sec"><h4>Starter weather icons</h4>
           <div class="hint">16x16 icons named after Home Assistant weather states, drawn in role colours (sun, cloud, rain, snow, bolt, moon, wind, alert) so each part can be recoloured. Files you edited are never overwritten; untouched copies of older versions are upgraded.</div>
           <div class="row"><button id="imgWeather">Install into weather/</button></div>
@@ -1233,14 +1243,24 @@ class LedPlaylistPanel extends HTMLElement {
       dlg.querySelector("#iClose").onclick = () => dlg.close();
       dlg.querySelector("#imgRescan").onclick = async () => { try { refresh(await this._ws("images", { entry_id: this.entryId }), "Rescanned"); } catch (e) { render(errText(e), true); } };
       dlg.querySelector("#imgWeather").onclick = async () => { try { const r = await this._ws("install_weather_icons", { entry_id: this.entryId }); refresh(r, `Installed ${r.installed} new, updated ${r.updated} icon(s)`); } catch (e) { render(errText(e), true); } };
-      dlg.querySelector("#imgFile").onchange = (e) => { const f = e.target.files[0]; if (f && !dlg.querySelector("#imgName").value) dlg.querySelector("#imgName").value = f.name; };
+      dlg.querySelector("#imgFile").onchange = (e) => {
+        const f = e.target.files[0];
+        // phone names often hold characters the images folder does not take (accents, colons): swap them for "_"
+        if (f && !dlg.querySelector("#imgName").value) dlg.querySelector("#imgName").value = f.name.replace(/[^A-Za-z0-9 ()._-]/g, "_").replace(/^[^A-Za-z0-9(]+/, "");
+      };
       dlg.querySelector("#imgUp").onclick = async () => {
         const f = dlg.querySelector("#imgFile").files[0];
         const name = dlg.querySelector("#imgName").value.trim();
         if (!f || !name) return render("Choose a file and a name", true);
+        if (f.size > 15_000_000) return render(`That file is ${(f.size / 1e6).toFixed(1)} MB, the limit is 15 MB`, true);
+        const msg = dlg.querySelector("#iMsg");
+        msg.textContent = `Uploading ${(f.size / 1e6).toFixed(1)} MB…`;
         try {
-          const data = await new Promise((res, rej) => { const fr = new FileReader(); fr.onload = () => res(String(fr.result).split(",")[1]); fr.onerror = rej; fr.readAsDataURL(f); });
-          refresh(await this._ws("image_upload", { entry_id: this.entryId, name, data }), `Uploaded ${name}`);
+          // the raw file goes over HTTP (the websocket cannot carry a phone photo)
+          const r = await this._hass.fetchWithAuth(`/api/led_playlist/image_upload/${encodeURIComponent(this.entryId)}?name=${encodeURIComponent(name)}`, { method: "POST", body: f });
+          const body = await r.json().catch(() => ({}));
+          if (!r.ok) throw new Error(body.message || `Upload failed (HTTP ${r.status})`);
+          refresh(body, `Uploaded ${name}`);
         } catch (e) { render(errText(e), true); }
       };
     };

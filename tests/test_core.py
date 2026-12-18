@@ -443,9 +443,11 @@ def test_image_resolve_rejects_escapes(tmp_path):
 
 def test_image_load_limits_and_corrupt(tmp_path):
     st = _store(tmp_path)
-    (st.root / "big.png").write_bytes(_png_bytes(Image.new("RGBA", (600, 4))))
+    (st.root / "wide.png").write_bytes(_png_bytes(Image.new("RGBA", (3000, 4))))
     (st.root / "broken.png").write_bytes(b"not a png")
-    assert st.load("big.png") is None and st.load("broken.png") is None
+    wide = st.load("wide.png")  # bigger than it needs to be: shrunk, not refused
+    assert wide.width == imglib.MAX_WORK_SIDE and 1 <= wide.height <= 2
+    assert st.load("broken.png") is None
 
 
 def test_recolor_nearest_tolerance_and_crisp_alpha():
@@ -491,12 +493,71 @@ def test_save_upload_validation(tmp_path):
     assert st.save_upload("mine/sun.png", good) == "mine/sun.png"
     assert st.load("mine/sun.png") is not None
     for name, data in [("../x.png", good), ("a.txt", good), ("x.png", b"garbage"),
-                       ("x.png", good * 100000), ("", good), ("a/../b.png", good)]:
+                       ("x.png", good + b"\0" * imglib.MAX_UPLOAD_BYTES), ("", good), ("a/../b.png", good)]:
         with pytest.raises(ValueError):
             st.save_upload(name, data)
-    with pytest.raises(ValueError):
-        st.save_upload("huge.png", _png_bytes(Image.new("RGBA", (600, 2))))
     assert not (tmp_path / "x.png").exists()
+
+
+def _photo_jpeg(size=(2016, 1512), orientation=6):
+    """A phone-like JPEG: noisy, with a red block at the stored top-left and an EXIF rotation flag."""
+    from PIL import ImageDraw
+
+    im = Image.merge("RGB", [Image.effect_noise(size, 60) for _ in range(3)])  # thousands of colours, like a photo
+    ImageDraw.Draw(im).rectangle((0, 0, size[0] // 5, size[1] // 5), fill=(255, 0, 0))
+    exif = Image.Exif()
+    exif[0x0112] = orientation
+    buf = io.BytesIO()
+    im.save(buf, "JPEG", quality=90, exif=exif)
+    return buf.getvalue()
+
+
+def test_big_photo_upload_is_kept_and_drawn_shrunk_and_upright(tmp_path):
+    st = _store(tmp_path)
+    data = _photo_jpeg()
+    assert len(data) > 1_000_000  # over the old 1 MB limit, and 2016 px is over the old 512 px limit
+    assert st.save_upload("phone/IMG_1.jpg", data) == "phone/IMG_1.jpg"
+    assert (tmp_path / "images" / "phone" / "IMG_1.jpg").read_bytes() == data  # the original is stored as sent
+    # listed the way people see it: stored sideways (EXIF 6), so 1512 wide and 2016 high
+    assert st.list() == [{"id": "phone/IMG_1.jpg", "w": 1512, "h": 2016}]
+    im = st.load("phone/IMG_1.jpg")
+    assert max(im.size) == imglib.MAX_WORK_SIDE and im.size[0] < im.size[1]  # shrunk, and turned upright
+    # orientation 6 turns the stored top-left corner into the top-right one
+    assert im.getpixel((im.width - 3, 3))[0] > 240 and im.getpixel((3, 3))[1] > 40  # red there, noise grey here
+    assert st.palette("phone/IMG_1.jpg") == []  # a photo has no sensible colours to recolour
+
+
+def test_upload_limits(tmp_path, monkeypatch):
+    st = _store(tmp_path)
+    with pytest.raises(ValueError, match="too large"):
+        st.save_upload("a.png", b"\0" * (imglib.MAX_UPLOAD_BYTES + 1))
+    monkeypatch.setattr(imglib, "MAX_IMAGE_PIXELS", 1000)
+    with pytest.raises(ValueError, match="megapixels"):
+        st.save_upload("big.png", _png_bytes(Image.new("RGBA", (40, 40))))
+    assert st.save_upload("ok.png", _png_bytes(Image.new("RGBA", (30, 30)))) == "ok.png"
+    # an over-limit file dropped into the folder is ignored, never decoded
+    (tmp_path / "images" / "dropped.png").write_bytes(_png_bytes(Image.new("RGBA", (40, 40))))
+    assert st.load("dropped.png") is None
+
+
+def test_image_cache_is_bounded(tmp_path, monkeypatch):
+    st = _store(tmp_path)
+    monkeypatch.setattr(imglib, "MAX_CACHE_BYTES", 3 * 100 * 100 * 4)
+    for i in range(10):
+        (tmp_path / "images" / f"{i}.png").write_bytes(_png_bytes(Image.new("RGBA", (100, 100), (i, 0, 0, 255))))
+        assert st.load(f"{i}.png") is not None
+    assert st._cache_bytes <= 3 * 100 * 100 * 4 and len(st._cache) <= 3
+
+
+def test_recolor_without_mapping_matches_the_per_colour_path():
+    rnd = random.Random(5)
+    im = Image.new("RGBA", (20, 20))
+    im.putdata([(rnd.randrange(256), rnd.randrange(256), rnd.randrange(256), rnd.choice([0, 60, 127, 128, 200, 255]))
+                for _ in range(400)])
+    for crisp in (True, False):
+        # a rule that matches no pixel takes the slow path and must give the same image as the bulk path
+        slow = imglib.recolor(im, {"#010203": "#040506"}, 0, crisp)
+        assert imglib.recolor(im, {}, 40, crisp).tobytes() == slow.tobytes()
 
 
 def test_install_folder_never_overwrites(tmp_path):

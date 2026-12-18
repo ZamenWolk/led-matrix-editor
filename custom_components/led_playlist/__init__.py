@@ -18,6 +18,7 @@ from homeassistant.helpers.typing import ConfigType
 from . import model
 from .const import DOMAIN, PANEL_URL_PATH, STATIC_URL
 from .manager import LedDisplay
+from .upload import ImageUploadView
 from .websocket import async_register_websocket
 
 _LOGGER = logging.getLogger(__name__)
@@ -58,6 +59,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         config={},
     )
     async_register_websocket(hass)
+    hass.http.register_view(ImageUploadView(hass))
 
     async def _publish(call: ServiceCall) -> None:
         entries = hass.config_entries.async_loaded_entries(DOMAIN)

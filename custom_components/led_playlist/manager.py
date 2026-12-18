@@ -603,11 +603,7 @@ class LedDisplay:
     async def async_image_palette(self, path: str) -> list[str]:
         return await self.hass.async_add_executor_job(self.images.palette, path)
 
-    async def async_upload_image(self, name: str, data_b64: str) -> list[dict]:
-        try:
-            data = base64.b64decode(data_b64, validate=True)
-        except ValueError as err:
-            raise ValueError("invalid upload") from err
+    async def async_upload_image(self, name: str, data: bytes) -> list[dict]:
         await self.hass.async_add_executor_job(self.images.save_upload, name, data)
         return await self.async_list_images()
 

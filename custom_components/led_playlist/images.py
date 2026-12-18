@@ -14,13 +14,17 @@ import shutil
 import threading
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 _LOGGER = logging.getLogger(__name__)
 
 IMAGE_EXTENSIONS = {".png", ".gif", ".jpg", ".jpeg", ".bmp", ".webp"}
-MAX_IMAGE_SIDE = 512
-MAX_UPLOAD_BYTES = 1_000_000
+MAX_UPLOAD_BYTES = 15_000_000   # HA's HTTP server takes up to 16 MiB per request
+MAX_IMAGE_PIXELS = 50_000_000   # a 48 MP phone photo fits; also bounds the memory needed to decode one
+MAX_WORK_SIDE = 1024            # bigger images are shrunk to this when used (a panel is 128x64)
+MAX_CACHE_BYTES = 64_000_000
+PALETTE_SIDE = 256
+PALETTE_MAX_COLOURS = 2048        # flat art, even anti-aliased, stays below this; a photo goes far above
 MAX_LISTED = 2000
 _SEGMENT_RE = re.compile(r"^[A-Za-z0-9()][A-Za-z0-9 ()._-]*$")
 
@@ -79,6 +83,14 @@ def recolor(
     rules = [(hex_to_rgb(k), hex_to_rgb(v)) for k, v in mapping.items()]
     limit = tolerance * tolerance
     im = im.convert("RGBA")
+    if not rules:  # nothing to recolour (photos): only the alpha rule, done in bulk instead of per colour
+        alpha = im.getchannel("A")
+        if crisp:
+            alpha = alpha.point(lambda a: 255 if a >= 128 else 0)
+        out = Image.new("RGBA", im.size, (0, 0, 0, 0))
+        out.paste(im, (0, 0), alpha.point(lambda a: 255 if a else 0))  # invisible pixels end up (0, 0, 0, 0)
+        out.putalpha(alpha)
+        return out
     data = im.tobytes()
     lut: dict[bytes, bytes] = {}
     for _count, (r, g, b, a) in im.getcolors(im.width * im.height) or []:
@@ -139,12 +151,42 @@ def scale_nearest(im: Image.Image, factor: int) -> Image.Image:
     return im.resize((im.width * factor, im.height * factor), Image.Resampling.NEAREST)
 
 
+def open_working(source) -> Image.Image:
+    """Decode an image for drawing: RGBA, EXIF-rotated, at most MAX_WORK_SIDE px on its longer side.
+
+    ``source`` is a path or a file object. Raises ValueError for an image over MAX_IMAGE_PIXELS and any
+    other exception for an unreadable file. JPEGs are decoded at reduced size, so a phone photo is cheap.
+    """
+    try:
+        im = Image.open(source)
+    except Image.DecompressionBombError as err:
+        raise ValueError(f"image larger than {MAX_IMAGE_PIXELS // 1_000_000} megapixels") from err
+    with im:
+        if im.width * im.height > MAX_IMAGE_PIXELS:
+            raise ValueError(f"image larger than {MAX_IMAGE_PIXELS // 1_000_000} megapixels")
+        if max(im.size) > MAX_WORK_SIDE:
+            if im.mode in ("P", "PA", "1"):  # palette images would be shrunk without blending
+                im = im.convert("RGBA")
+            im.thumbnail((MAX_WORK_SIDE, MAX_WORK_SIDE), Image.Resampling.LANCZOS)
+        return ImageOps.exif_transpose(im).convert("RGBA")
+
+
+def _shown_size(im: Image.Image) -> tuple[int, int]:
+    """Width and height as people see the image (phone photos are often stored sideways, with an EXIF flag)."""
+    try:
+        sideways = im.getexif().get(0x0112) in (5, 6, 7, 8)
+    except Exception:  # noqa: BLE001
+        sideways = False
+    return (im.height, im.width) if sideways else (im.width, im.height)
+
+
 class ImageStore:
     """Images below ``root``, addressed by relative POSIX path (``weather/sunny.png``)."""
 
     def __init__(self, root: Path) -> None:
         self.root = root
         self._cache: dict[tuple[str, int], Image.Image] = {}
+        self._cache_bytes = 0
         self._lock = threading.Lock()
 
     # ------------------------------------------------------------- lookup
@@ -183,18 +225,20 @@ class ImageStore:
         if cached is not None:
             return cached.copy()
         try:
-            with Image.open(path) as im:
-                if im.width > MAX_IMAGE_SIDE or im.height > MAX_IMAGE_SIDE:
-                    _LOGGER.warning("Image %s is larger than %d px, ignoring it", rel, MAX_IMAGE_SIDE)
-                    return None
-                rgba = im.convert("RGBA")
+            rgba = open_working(path)
+        except ValueError as err:
+            _LOGGER.warning("Image %s ignored: %s", rel, err)
+            return None
         except Exception:  # noqa: BLE001 - unreadable / corrupt image
             _LOGGER.warning("Cannot read image %s", rel)
             return None
+        size = rgba.width * rgba.height * 4
         with self._lock:
-            if len(self._cache) > 256:
+            if self._cache_bytes + size > MAX_CACHE_BYTES or len(self._cache) > 256:
                 self._cache.clear()
+                self._cache_bytes = 0
             self._cache[key] = rgba
+            self._cache_bytes += size
         return rgba.copy()
 
     # ------------------------------------------------------------- listing
@@ -212,7 +256,8 @@ class ImageStore:
                 continue
             try:
                 with Image.open(path) as im:
-                    out.append({"id": rel, "w": im.width, "h": im.height})
+                    w, h = _shown_size(im)
+                    out.append({"id": rel, "w": w, "h": h})
             except Exception:  # noqa: BLE001
                 continue
         return out
@@ -222,8 +267,14 @@ class ImageStore:
         im = self.load(rel)
         if im is None:
             return []
+        if max(im.size) > PALETTE_SIDE:  # a photo has too many colours to list; a sample is enough to rank them
+            k = PALETTE_SIDE / max(im.size)
+            im = im.resize((max(1, round(im.width * k)), max(1, round(im.height * k))), Image.Resampling.NEAREST)
+        found = im.getcolors(PALETTE_MAX_COLOURS)
+        if found is None:  # thousands of colours: a photo, there is nothing sensible to recolour
+            return []
         counts: dict[tuple[int, int, int], int] = {}
-        for count, (r, g, b, a) in im.getcolors(im.width * im.height) or []:
+        for count, (r, g, b, a) in found:
             if a >= 128:
                 counts[(r, g, b)] = counts.get((r, g, b), 0) + count
         ranked = sorted(counts.items(), key=lambda kv: -kv[1])[:limit]
@@ -233,7 +284,7 @@ class ImageStore:
     def save_upload(self, name: str, data: bytes) -> str:
         """Validate and store an uploaded image. Returns its relative path. Raises ValueError."""
         if len(data) > MAX_UPLOAD_BYTES:
-            raise ValueError("image too large (max 1 MB)")
+            raise ValueError(f"image too large (max {MAX_UPLOAD_BYTES // 1_000_000} MB)")
         name = name.strip().lstrip("/")
         parts = name.split("/")
         if (
@@ -244,10 +295,7 @@ class ImageStore:
         ):
             raise ValueError("invalid file name (letters, digits, space . _ - ( ) and / only)")
         try:
-            with Image.open(io.BytesIO(data)) as im:
-                if im.width > MAX_IMAGE_SIDE or im.height > MAX_IMAGE_SIDE:
-                    raise ValueError(f"image larger than {MAX_IMAGE_SIDE}x{MAX_IMAGE_SIDE}")
-                im.load()
+            open_working(io.BytesIO(data))  # must decode; the file itself is stored as it was sent
         except ValueError:
             raise
         except Exception as err:  # noqa: BLE001
