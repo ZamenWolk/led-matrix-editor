@@ -279,6 +279,60 @@ def test_text_wrap_and_newlines(reg):
     assert list(boxes1.values())[0][3] >= 30
 
 
+def test_colour_tags_parse():
+    parse = renderer.parse_colour_tags
+    assert parse("plain", "#112233") == ("plain", ["#112233"] * 5)
+    assert parse("a[c=#F00]b[/c]c", "#000000") == ("abc", ["#000000", "#ff0000", "#000000"])
+    # nesting: the inner tag wins, then the outer colour comes back
+    assert parse("[c=#00f]x[c=#0f0]y[/c]z[/c]w", "#fff000")[1] == ["#0000ff", "#00ff00", "#0000ff", "#fff000"]
+    # an unclosed tag runs to the end, a stray closing tag is ignored
+    assert parse("[c=#00f]ab", "#000000") == ("ab", ["#0000ff"] * 2)
+    assert parse("a[/c]b", "#000000") == ("ab", ["#000000"] * 2)
+    # escaped and invalid tags stay visible as text
+    assert parse("[[c=#f00]x[[/c]", "#000000")[0] == "[c=#f00]x[/c]"
+    assert parse("[c=red]x[c=#ggg]y[c=]", "#000000")[0] == "[c=red]x[c=#ggg]y[c=]"
+    assert parse("[1] [2]", "#000000")[0] == "[1] [2]"
+
+
+def _colours(img):
+    return set(img.get_flattened_data()) - {(0, 0, 0)}
+
+
+def test_colour_tags_draw_each_run_in_its_colour(reg):
+    frame = _text_frame(text="[c=#00ff00]ab[/c] cd [c=#0000ff]ef[/c]", color="#ff0000", antialias=False)
+    img, boxes = renderer.render_frame(frame, {}, reg, SIZE)
+    assert _colours(img) == {(0, 255, 0), (255, 0, 0), (0, 0, 255)}
+    # runs follow each other left to right: green, then red, then blue
+    def xs(rgb):
+        return [i % W for i, px in enumerate(img.get_flattened_data()) if px == rgb]
+    assert max(xs((0, 255, 0))) < min(xs((255, 0, 0))) and max(xs((255, 0, 0))) < min(xs((0, 0, 255)))
+
+
+def test_colour_tags_do_not_change_the_layout(reg):
+    for kw in ({}, {"align": "center", "w": 100}, {"align": "right", "w": 100}, {"antialias": True}, {"size": 8}):
+        kw = {"antialias": False, **kw}
+        plain, box_plain = renderer.render_frame(_text_frame(text="Hello world", **kw), {}, reg, SIZE)
+        tagged, box_tag = renderer.render_frame(
+            _text_frame(text="He[c=#00ff00]llo[/c] w[c=#0000ff]or[/c]ld", **kw), {}, reg, SIZE)
+        assert list(box_tag.values()) == list(box_plain.values())
+        ink = lambda im: {i for i, px in enumerate(im.get_flattened_data()) if px != (0, 0, 0)}
+        assert ink(tagged) == ink(plain)
+
+
+def test_colour_tag_carries_over_wrapped_lines(reg):
+    frame = _text_frame(text="[c=#00ff00]aaa bbb ccc ddd eee[/c]", w=40, size=10, antialias=False)
+    img, boxes = renderer.render_frame(frame, {}, reg, SIZE)
+    assert boxes[frame["layers"][0]["id"]][3] > 2 * 10  # it did wrap
+    assert _colours(img) == {(0, 255, 0)}  # every line is green, none falls back to the layer colour
+
+
+def test_colour_tags_with_antialiasing_and_valign(reg):
+    frame = _text_frame(text="[c=#00ff00]Hi[/c]\nthere", antialias=True, valign="middle", h=40)
+    img, _ = renderer.render_frame(frame, {}, reg, SIZE)
+    assert any(g > r and g > b for r, g, b in _colours(img))  # green ink exists
+    assert any(r > g and r > b for r, g, b in _colours(img))  # and the layer colour on line two
+
+
 def test_hidden_layer_not_rendered(reg):
     frame = _text_frame()
     frame["layers"][0]["visible"] = False

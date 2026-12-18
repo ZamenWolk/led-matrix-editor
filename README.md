@@ -9,7 +9,7 @@ It is a custom integration (backend) with a sidebar editor panel and a Lovelace 
 - Per frame: **uniform background colour** + ordered **layers**
   - **Pixel layers**: pencil, eraser, flood fill, colour picker, brush size, undo/redo
   - **Text layers**: Home Assistant **templates** (`{{ states('sensor.x') }}`, `now()`, `{% if %}`...),
-    font, size, colour, alignment, wrapping, crisp or anti-aliased
+    font, size, colour, alignment, wrapping, crisp or anti-aliased, and **colour tags** to colour part of the text
   - **Icon layers**: any of the ~7,400 **Material Design Icons** (`mdi:thermometer`...), one colour, any size,
     crisp or anti-aliased, with a search picker; the name can be a template
   - **Image layers**: PNG/GIF/JPEG/BMP/WebP from `<config>/led_playlist/images/` (upload in the editor or copy files),
@@ -121,6 +121,23 @@ delete playlists (a display always keeps at least one). Switching playlists save
 - Deleting the playlist that is on the display does not change the display; it keeps showing it until you publish
   another one.
 - Existing single-playlist setups are migrated on first start: the playlist becomes "Default" and stays on the display.
+
+## Text layers: colour tags
+
+Colour part of a text with tags: `Temp [c=#00ff00]21.4[/c] C`. The colour is `#rrggbb` or `#rgb`; outside any tag the
+text has the layer's colour. Tags can nest (the inner colour wins, then the outer one comes back), an unclosed tag runs
+to the end, and a stray `[/c]` is ignored. In the editor, select some text and press **Colour selection**.
+
+- The tags are plain text inside the template, so the colour can be dynamic. It is resolved when you publish, like the
+  rest: `[c={{ '#ff0000' if is_state('binary_sensor.door','on') else '#00ff00' }}]{{ states('sensor.x') }}[/c]`.
+- A tag whose colour is not valid (`[c=red]`) is shown as normal text. To show a valid tag as text, double the first
+  bracket: `[[c=#f00]` prints `[c=#f00]`.
+- Tags take no room: wrapping, alignment and the box size are computed on the text without them, and a colour that
+  is still open at a line break carries on to the next line.
+- A fallback text can contain tags too.
+- Text is now measured the way it is drawn: crisp text uses the hinted glyph widths. Earlier versions measured crisp text
+  with the anti-aliased widths, which made centred or right-aligned crisp text a few pixels off and wrapped it too
+  early or too late on some fonts.
 
 ## Icon layers (Material Design Icons)
 

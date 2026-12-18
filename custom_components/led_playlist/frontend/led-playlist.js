@@ -606,6 +606,11 @@ class LedPlaylistPanel extends HTMLElement {
         <button data-snip="{{ state_attr('weather.home','temperature') }}">attr</button>
         <button data-snip="{% if is_state('x.y','on') %}ON{% else %}OFF{% endif %}">if</button>
       </div>
+      <div class="row" style="align-items:center">
+        <input type="color" id="tagColor" value="#ff0000" title="Colour for the selected text">
+        <button data-act="tagColor" title="Wrap the selected text in a colour tag, [c=#rrggbb]...[/c]">Colour selection</button>
+        <span class="hint" style="flex:1">Write <code>[c=#f00]red[/c]</code> to colour part of the text. A tag can hold a template, e.g. <code>[c={{ '#f00' if is_state('x.y','on') else '#0f0' }}]</code>. Type <code>[[c=</code> to show a tag as text.</span>
+      </div>
       <div id="tplout" class="hint"></div>
       <div class="row">
         <label style="flex:2">Font<select data-scope="layer" data-k="font">${fonts}</select></label>
@@ -812,6 +817,7 @@ class LedPlaylistPanel extends HTMLElement {
         case "toggleRoles": this._showRoles = !this._showRoles; this._renderLayerProps(); break;
         case "resetSrc": { const l = this.layer; if (l?.recolor && b.dataset.src in l.recolor) { this._mutate(`recolor:${l.id}:${b.dataset.src}`, () => { delete l.recolor[b.dataset.src]; }); this._renderRecolor(); } break; }
         case "addSrc": { const l = this.layer; const v = this.$("addSrcColor").value.toLowerCase(); if (l?.type === "image") { this._palette = [...new Set([...(this._palette || []), v])]; this._renderRecolor(); } break; }
+        case "tagColor": this._tagSelection(this.$("tagColor").value); break;
         case "insEnt": { const v = this.$("entPick").value.trim(); if (v) this._insertText(`{{ states('${v}') }}`); break; }
       }
     });
@@ -819,6 +825,19 @@ class LedPlaylistPanel extends HTMLElement {
       const row = e.target.closest(".layer");
       if (row && !e.target.closest("button")) { this.layerId = row.dataset.id; this._renderLayers(); this._renderLayerProps(); this._paint(); }
     });
+  }
+  /** Wrap the selected text of the text box in a colour tag (no selection: insert an empty pair and sit inside it). */
+  _tagSelection(colour) {
+    const ta = this.$("txt");
+    const l = this.layer;
+    if (!ta || !l) return;
+    const a = ta.selectionStart ?? ta.value.length, b = ta.selectionEnd ?? a;
+    const open = `[c=${colour}]`, close = "[/c]";
+    ta.value = ta.value.slice(0, a) + open + ta.value.slice(a, b) + close + ta.value.slice(b);
+    ta.focus();
+    ta.selectionStart = a + open.length;
+    ta.selectionEnd = b + open.length;
+    this._mutate(`layer:${l.id}:text`, () => { l.text = ta.value; });
   }
   _insertText(s) {
     const ta = this.$("txt");
