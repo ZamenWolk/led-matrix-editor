@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import io
+import re
 from typing import Any
 
 from PIL import Image, ImageDraw
@@ -33,31 +34,78 @@ def decode_png(data_uri: str, size: tuple[int, int]) -> Image.Image:
     return layer
 
 
-def _wrap(font, text: str, max_width: int | None) -> list[str]:
-    lines: list[str] = []
+# Inline colour tags in a text layer: "[c=#ff0000]red[/c]" ("#f00" works too, tags can nest). A tag
+# with a doubled bracket ("[[c=#f00]" or "[[/c]") is shown as plain text, with one bracket.
+_TAG = re.compile(r"\[(\[?)(?:c=(#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{3}))|(/c))\]")
+
+
+def parse_colour_tags(text: str, default: str) -> tuple[str, list[str]]:
+    """Strip the colour tags; return (plain text, "#rrggbb" colour of each plain character)."""
+    plain: list[str] = []
+    colours: list[str] = []
+    stack = [default]
+
+    def add(chunk: str) -> None:
+        plain.append(chunk)
+        colours.extend([stack[-1]] * len(chunk))
+
+    pos = 0
+    for m in _TAG.finditer(text):
+        add(text[pos : m.start()])
+        pos = m.end()
+        if m.group(1):  # escaped: keep the tag as text, minus one bracket
+            add(m.group(0)[1:])
+        elif m.group(3):  # a closing tag with nothing open is ignored
+            if len(stack) > 1:
+                stack.pop()
+        else:
+            code = m.group(2).lower()
+            if len(code) == 4:
+                code = "#" + "".join(ch * 2 for ch in code[1:])
+            stack.append(code)
+    add(text[pos:])
+    return "".join(plain), colours
+
+
+def _wrap(font, text: str, max_width: int | None, mode: str = "") -> list[tuple[int, int]]:
+    """Split text into display lines; each line is a (start, end) slice of text.
+
+    mode is the draw mode ("1" = crisp): hinted glyphs have other widths than anti-aliased ones.
+    """
+    spans: list[tuple[int, int]] = []
+    pos = 0
     for paragraph in text.split("\n"):
+        base = pos
+        pos += len(paragraph) + 1
         if max_width is None or not paragraph:
-            lines.append(paragraph)
+            spans.append((base, base + len(paragraph)))
             continue
-        current = ""
+        cur: tuple[int, int] | None = None
+        word_at = base
         for word in paragraph.split(" "):
-            candidate = word if not current else f"{current} {word}"
-            if font.getlength(candidate) <= max_width:
-                current = candidate
+            ws, we = word_at, word_at + len(word)
+            word_at = we + 1
+            cand = (ws, we) if cur is None or cur[0] == cur[1] else (cur[0], we)
+            if font.getlength(text[cand[0] : cand[1]], mode=mode) <= max_width:
+                cur = cand
                 continue
-            if current:
-                lines.append(current)
-                current = ""
+            if cur is not None and cur[1] > cur[0]:
+                spans.append(cur)
             # a single word wider than the box: break it by characters
-            while font.getlength(word) > max_width and len(word) > 1:
-                cut = len(word) - 1
-                while cut > 1 and font.getlength(word[:cut]) > max_width:
+            while we - ws > 1 and font.getlength(text[ws:we], mode=mode) > max_width:
+                cut = we - ws - 1
+                while cut > 1 and font.getlength(text[ws : ws + cut], mode=mode) > max_width:
                     cut -= 1
-                lines.append(word[:cut])
-                word = word[cut:]
-            current = word
-        lines.append(current)
-    return lines
+                spans.append((ws, ws + cut))
+                ws += cut
+            cur = (ws, we)
+        spans.append(cur if cur is not None else (base, base))
+    return spans
+
+
+def _offset(font, line: str, k: int, mode: str) -> float:
+    """x of character k when the whole line is drawn at once (kerning with the previous character included)."""
+    return font.getlength(line[: k + 1], mode=mode) - font.getlength(line[k], mode=mode) if k else 0.0
 
 
 def render_text_layer(
@@ -68,12 +116,15 @@ def render_text_layer(
     ascent, descent = font.getmetrics()
     line_h = max(1, ascent + descent + layer["line_spacing"])
     box_w = layer["w"]
-    lines = _wrap(font, text, box_w if layer["wrap"] else None)
+    text, char_colours = parse_colour_tags(text, layer["color"])
+    mode = "L" if layer["antialias"] else "1"
+    spans = _wrap(font, text, box_w if layer["wrap"] else None, mode)
+    lines = [text[a:b] for a, b in spans]
     # Some fonts (pixel fonts at sizes off their native grid) draw glyphs a pixel or two outside the
     # ascent/descent line box. Pad the layout by that overshoot so the ink stays inside the box.
     pad_top = pad_bottom = 0
     for line in (ln for ln in lines if ln):
-        _, top, _, bottom = font.getbbox(line, anchor="la")
+        _, top, _, bottom = font.getbbox(line, anchor="la", mode=mode)
         pad_top = max(pad_top, -top)
         pad_bottom = max(pad_bottom, bottom - (ascent + descent))
     total_h = pad_top + line_h * len(lines) + pad_bottom
@@ -81,7 +132,6 @@ def render_text_layer(
     canvas = Image.new("RGBA", size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(canvas)
     draw.fontmode = "L" if layer["antialias"] else "1"
-    fill = hex_to_rgb(layer["color"]) + (255,)
     if layer["valign"] == "middle":
         y = layer["y"] + (box_h - total_h) // 2
     elif layer["valign"] == "bottom":
@@ -89,16 +139,29 @@ def render_text_layer(
     else:
         y = layer["y"]
     y += pad_top
-    for line in lines:
+    for (a, b), line in zip(spans, lines):
         if line:
-            width = font.getlength(line)
+            width = font.getlength(line, mode=mode)
             if layer["align"] == "center":
                 x = layer["x"] + (box_w - width) / 2
             elif layer["align"] == "right":
                 x = layer["x"] + box_w - width
             else:
                 x = layer["x"]
-            draw.text((round(x), y), line, font=font, fill=fill, anchor="la")
+            # one draw call per run of the same colour, placed by the width of the text before it
+            x0 = round(x)
+            k = 0
+            while k < len(line):
+                colour = char_colours[a + k]
+                j = k
+                while j < len(line) and char_colours[a + j] == colour:
+                    j += 1
+                if line[k:j].strip():
+                    draw.text(
+                        (x0 + _offset(font, line, k, mode), y), line[k:j], font=font,
+                        fill=hex_to_rgb(colour) + (255,), anchor="la",
+                    )
+                k = j
         y += line_h
     return canvas, [layer["x"], layer["y"], box_w, box_h]
 
