@@ -121,8 +121,8 @@ def render_image_layer(
         return None
     used[layer["id"]] = chosen
     im = recolor(im, layer["recolor"], layer["tolerance"])
-    size = target_size(im.width, im.height, layer["fit"], layer["scale"], layer["w"], layer["h"])
-    im = resize_image(im, size, layer["resize"] == "smooth")
+    target = target_size(im.width, im.height, layer["fit"], layer["scale"], layer["w"], layer["h"])
+    im = resize_image(im, target, layer["resize"] == "smooth")
     canvas = Image.new("RGBA", size, (0, 0, 0, 0))
     canvas.paste(im, (layer["x"], layer["y"]))
     return canvas, [layer["x"], layer["y"], im.width, im.height]
