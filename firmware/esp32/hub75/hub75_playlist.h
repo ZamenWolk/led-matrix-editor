@@ -9,13 +9,22 @@
 // is one frame: a 20-byte big-endian header
 //   0  u8   format    1
 //   1  u8   encoding  0 = raw RGB565, 1 = RLE
-//   2  u16  flags     0 (reserved)
+//   2  u16  flags     repeat group, see below (0 = plain frame)
 //   4  u32  version   playlist id (never 0)
 //   8  u16  index     0-based position in the playlist
 //   10 u16  count     number of frames
 //   12 u32  ms        display time
 //   16 u16  width
 //   18 u16  height
+// flags (repeat groups, like the repeat signs on a music sheet): a group is a run of
+// consecutive frames played `repeat` times in a row, then playback goes on after it.
+//   bit 0      frame starts a group
+//   bit 1      frame ends a group (a one-frame group has both bits)
+//   bits 2-7   reserved, 0
+//   bits 8-15  repeat count (2..255) on the frame that ends the group, 0 elsewhere
+// Groups do not overlap and do not nest. The whole playlist loops forever. A playlist
+// whose groups are malformed is played as plain frames.
+//
 // then the pixels, row by row from the top-left corner:
 //   raw: width*height RGB565 pixels, 2 bytes each, big-endian
 //   RLE: control byte c, then
@@ -52,6 +61,9 @@ static constexpr uint8_t ENC_RAW = 0;
 static constexpr uint8_t ENC_RLE = 1;
 static constexpr uint16_t MAX_FRAMES = 1024;  // must match MAX_FRAMES in encoding.py
 static constexpr uint32_t MIN_DURATION_MS = 40;  // must match MIN_DURATION_MS in encoding.py
+static constexpr uint16_t FLAG_GROUP_START = 0x01;
+static constexpr uint16_t FLAG_GROUP_END = 0x02;
+static constexpr uint16_t MIN_REPEAT = 2;  // must match MIN_REPEAT in encoding.py
 
 // A buffer in PSRAM when available (internal RAM otherwise), freed automatically.
 class Blob {
@@ -96,6 +108,7 @@ class Blob {
 
 struct Frame {
   uint32_t duration_ms{0};
+  uint16_t flags{0};  // repeat group, see the wire format
   uint8_t encoding{ENC_RAW};
   Blob data;
 };
@@ -124,6 +137,48 @@ inline Playlist active;
 inline Playlist staging;
 inline size_t current = 0;
 inline uint32_t shown_since = 0;
+inline size_t group_start = 0;  // first frame of the group being played
+inline uint16_t group_pass = 0;  // passes of that group already completed
+
+// Start showing `active` from its first frame.
+inline void restart_playback() {
+  current = 0;
+  group_start = 0;
+  group_pass = 0;
+  shown_since = esphome::millis();
+}
+
+// True when the frames' group flags are valid: groups are closed, do not nest, and repeat
+// 2..255 times; a repeat count only appears on a frame that ends a group.
+inline bool groups_valid(const std::vector<Frame> &frames) {
+  bool open = false;
+  for (const auto &f : frames) {
+    const bool starts = f.flags & FLAG_GROUP_START, ends = f.flags & FLAG_GROUP_END;
+    const uint16_t repeat = f.flags >> 8;
+    if (starts) {
+      if (open)
+        return false;
+      open = true;
+    }
+    if (ends) {
+      if (!open || repeat < MIN_REPEAT)
+        return false;
+      open = false;
+    } else if (repeat != 0) {
+      return false;
+    }
+  }
+  return !open;
+}
+
+// Malformed groups are not worth refusing the playlist for: play the frames in a straight line.
+inline void drop_groups_if_invalid(Playlist &pl) {
+  if (groups_valid(pl.frames))
+    return;
+  ESP_LOGW(TAG, "Playlist %08X has malformed repeat groups, playing it without them", (unsigned) pl.version);
+  for (auto &f : pl.frames)
+    f.flags = 0;
+}
 
 inline uint16_t read_be16(const uint8_t *p) { return (uint16_t(p[0]) << 8) | p[1]; }
 inline uint32_t read_be32(const uint8_t *p) {
@@ -179,6 +234,7 @@ inline bool on_frame(const std::string &msg) {
   const auto *p = reinterpret_cast<const uint8_t *>(msg.data());
   const uint8_t format = p[0];
   const uint8_t encoding = p[1];
+  const uint16_t flags = read_be16(p + 2);
   const uint32_t version = read_be32(p + 4);
   const uint16_t index = read_be16(p + 8);
   const uint16_t count = read_be16(p + 10);
@@ -224,20 +280,42 @@ inline bool on_frame(const std::string &msg) {
   Frame &f = staging.frames[index];
   f.data = std::move(blob);
   f.encoding = encoding;
+  f.flags = flags;
   f.duration_ms = duration < MIN_DURATION_MS ? MIN_DURATION_MS : duration;
-  ESP_LOGD(TAG, "Frame %u/%u of playlist %08X (%u ms, %u bytes)", index + 1, count, (unsigned) version,
-           (unsigned) f.duration_ms, (unsigned) len);
+  ESP_LOGD(TAG, "Frame %u/%u of playlist %08X (%u ms, %u bytes, flags %04X)", index + 1, count, (unsigned) version,
+           (unsigned) f.duration_ms, (unsigned) len, (unsigned) flags);
 
   if (!staging.complete())
     return false;
 
+  drop_groups_if_invalid(staging);
   active = std::move(staging);  // frees the previous playlist
   staging = Playlist{};
-  current = 0;
-  shown_since = esphome::millis();
+  restart_playback();
   ESP_LOGI(TAG, "Playlist %08X active: %u frames, %u bytes", (unsigned) active.version,
            (unsigned) active.frames.size(), (unsigned) active.bytes());
   return true;
+}
+
+// Move to the frame that follows `current`: the start of the group again while it still has passes
+// left, otherwise the next frame (the first one after the last).
+inline void advance() {
+  const Frame &f = active.frames[current];
+  if (f.flags & FLAG_GROUP_END) {
+    if (++group_pass < (f.flags >> 8)) {
+      current = group_start;
+      return;
+    }
+    group_pass = 0;
+  }
+  size_t next = current + 1;
+  if (next >= active.frames.size())
+    next = 0;
+  if (active.frames[next].flags & FLAG_GROUP_START) {
+    group_start = next;
+    group_pass = 0;
+  }
+  current = next;
 }
 
 // Call often (e.g. every 20 ms). Returns true when the next frame is due.
@@ -251,7 +329,7 @@ inline bool tick() {
     return false;
   // Keep a steady cadence; resync if we fell far behind.
   shown_since = elapsed < 2 * dur ? shown_since + dur : now;
-  current = (current + 1) % active.frames.size();
+  advance();
   return true;
 }
 
@@ -277,7 +355,8 @@ struct FlashHeader {
 
 struct RecordHeader {
   uint8_t encoding;
-  uint8_t reserved[3];
+  uint8_t reserved;  // 0
+  uint16_t flags;    // repeat group (these were reserved bytes, 0 in playlists saved before groups existed)
   uint32_t duration_ms;
   uint32_t length;
 };
@@ -322,6 +401,7 @@ inline bool save_active() {
     esphome::App.feed_wdt();
     RecordHeader rh{};
     rh.encoding = f.encoding;
+    rh.flags = f.flags;
     rh.duration_ms = f.duration_ms;
     rh.length = f.data.size();
     if (esp_partition_write(part, off, &rh, sizeof(rh)) != ESP_OK ||
@@ -388,6 +468,7 @@ inline bool load_saved() {
     crc = esp_rom_crc32_le(crc, reinterpret_cast<const uint8_t *>(&rh), sizeof(rh));
     crc = esp_rom_crc32_le(crc, blob.data(), rh.length);
     f.encoding = rh.encoding;
+    f.flags = rh.flags;
     f.duration_ms = rh.duration_ms < MIN_DURATION_MS ? MIN_DURATION_MS : rh.duration_ms;
     f.data = std::move(blob);
     off += sizeof(rh) + rh.length;
@@ -398,9 +479,9 @@ inline bool load_saved() {
     return false;
   }
 
+  drop_groups_if_invalid(pl);
   active = std::move(pl);
-  current = 0;
-  shown_since = esphome::millis();
+  restart_playback();
   ESP_LOGI(TAG, "Playlist %08X loaded from flash: %u frames, %u bytes", (unsigned) active.version,
            (unsigned) active.frames.size(), (unsigned) active.bytes());
   return true;

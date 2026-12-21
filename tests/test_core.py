@@ -105,6 +105,108 @@ def test_version_never_zero_and_content_derived():
     assert v1 != encoding.compute_version([(raw, 1000)], W, H, salt=5)
 
 
+# ---------------------------------------------------------------- repeat groups
+def _sheet_flags():
+    """Frames 1-4 x3, frame 5 once, frames 6-7 x5 (the example from the feature request)."""
+    mk = encoding.make_flags
+    return [mk(True, False), 0, 0, mk(False, True, 3), 0, mk(True, False), mk(False, True, 5)]
+
+
+def test_group_flags_in_header_and_parser():
+    flags = encoding.make_flags(False, True, 3)
+    assert flags == 0x0302
+    msg = encoding.build_message(
+        encoding=0, payload=b"\x00\x00" * (W * H), version=7, index=0, count=1,
+        duration_ms=100, width=W, height=H, flags=flags,
+    )
+    assert struct.unpack_from(">H", msg, 2)[0] == 0x0302
+    parsed = encoding.parse_message(msg)
+    assert (parsed["group_start"], parsed["group_end"], parsed["repeat"]) == (False, True, 3)
+    assert encoding.make_flags(True, False, 9) == 0x0001  # the count only counts on the end frame
+    assert encoding.make_flags(True, True, 4) == 0x0403  # one-frame group
+
+
+def test_play_order_follows_the_repeat_signs():
+    assert encoding.play_order(_sheet_flags()) == [0, 1, 2, 3] * 3 + [4] + [5, 6] * 5
+    assert encoding.play_order([0, 0, 0]) == [0, 1, 2]
+    assert encoding.play_order([encoding.make_flags(True, True, 4)]) == [0] * 4
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        [encoding.make_flags(True, False)],  # never closed
+        [encoding.make_flags(False, True, 3)],  # ends without a start
+        [encoding.make_flags(True, False), encoding.make_flags(True, False), encoding.make_flags(False, True, 2)],  # nested
+        [encoding.make_flags(True, True, 1)],  # repeat below 2
+        [0x0001, 0x0302 | 0x0000, 0x0301],  # count on a frame that ends nothing
+        [0x0100],
+    ],
+)
+def test_invalid_groups_are_rejected(flags):
+    with pytest.raises(ValueError):
+        encoding.check_flags(flags)
+
+
+def test_version_depends_on_groups_but_not_on_empty_flags():
+    raw = b"\x00\x00" * (W * H)
+    frames = [(raw, 1000), (raw, 1000)]
+    plain = encoding.compute_version(frames, W, H)
+    assert encoding.compute_version(frames, W, H, flags=[0, 0]) == plain  # playlists without groups keep their id
+    g3 = [encoding.make_flags(True, False), encoding.make_flags(False, True, 3)]
+    g4 = [encoding.make_flags(True, False), encoding.make_flags(False, True, 4)]
+    assert len({plain, encoding.compute_version(frames, W, H, flags=g3), encoding.compute_version(frames, W, H, flags=g4)}) == 3
+
+
+def _frames(n):
+    return [{"id": f"f{i}"} for i in range(n)]
+
+
+def test_normalize_groups_keeps_only_valid_ones():
+    frames = _frames(7)
+    g = model.normalize_groups(
+        [
+            {"first": "f5", "last": "f6", "times": 5},
+            {"first": "f0", "last": "f3", "times": 3},
+            {"first": "f2", "last": "f4", "times": 9},  # overlaps the group starting earlier: dropped
+            {"first": "f4", "last": "f4", "times": 1},  # one play is not a group
+            {"first": "f3", "last": "f1", "times": 2},  # backwards
+            {"first": "nope", "last": "f1", "times": 2},  # unknown frame
+            {"first": "f4", "last": "f4", "times": 999},  # clamped to 255
+            "junk",
+        ],
+        frames,
+    )
+    assert g == [
+        {"first": "f0", "last": "f3", "times": 3},
+        {"first": "f4", "last": "f4", "times": 255},
+        {"first": "f5", "last": "f6", "times": 5},
+    ]
+    assert model.normalize_groups(None, frames) == []
+
+
+def test_playlist_groups_survive_normalisation_and_become_flags():
+    def fr(i):
+        return {"id": f"f{i}", "layers": []}
+
+    raw = {
+        "frames": [fr(i) for i in range(7)],
+        "groups": [{"first": "f0", "last": "f3", "times": 3}, {"first": "f5", "last": "f6", "times": 5}],
+    }
+    pl = model.normalize_playlist(raw, W, H)
+    assert pl["groups"] == raw["groups"]
+    assert model.frame_flags(pl) == _sheet_flags()
+    encoding.check_flags(model.frame_flags(pl))
+    # deleting a group's last frame in the editor must not leave a dangling group
+    raw["frames"].pop(6)
+    assert model.normalize_playlist(raw, W, H)["groups"] == [{"first": "f0", "last": "f3", "times": 3}]
+
+
+def test_playlist_without_groups_has_no_flags():
+    pl = model.default_playlist(W, H)
+    assert pl["groups"] == [] and model.frame_flags(pl) == [0]
+
+
 # ---------------------------------------------------------------- model
 def _png_data_uri(img):
     buf = io.BytesIO()

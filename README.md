@@ -5,7 +5,7 @@ It is a custom integration (backend) with a sidebar editor panel and a Lovelace 
 
 - **Several named playlists per display** (Day, Night, Party...): you edit any of them, and publishing one puts it
   on the display (the ESP holds one playlist at a time)
-- Playlist of frames, each with its own **display time**
+- Playlist of frames, each with its own **display time** (40 ms minimum), and **repeat groups** ("play frames 1 to 4 three times")
 - Per frame: **uniform background colour** + ordered **layers**
   - **Pixel layers**: pencil, eraser, flood fill, colour picker, brush size, undo/redo
   - **Text layers**: Home Assistant **templates** (`{{ states('sensor.x') }}`, `now()`, `{% if %}`...),
@@ -61,10 +61,14 @@ One MQTT message per frame, 20-byte big-endian header, then pixels row by row fr
 ```
 0  u8  format = 1          10 u16 count
 1  u8  encoding 0 raw / 1 RLE  12 u32 display time (ms)
-2  u16 flags = 0          16 u16 width
+2  u16 flags (repeat group) 16 u16 width
 4  u32 playlist version   18 u16 height
 8  u16 frame index
 ```
+
+`flags` carries the repeat group (0 = plain frame): bit 0 = frame starts a group, bit 1 = frame ends it (a one-frame
+group has both), bits 8-15 = repeat count (2..255) on the frame that ends the group. A firmware that does not know
+groups ignores the field and plays the frames in a straight line.
 
 Pixels are big-endian RGB565 (raw), or PackBits over 16-bit pixels (RLE); whichever is smaller is sent.
 The playlist version is a CRC of the content (never 0), so an unchanged playlist is never re-sent, and an
@@ -127,6 +131,21 @@ delete playlists (a display always keeps at least one). Switching playlists save
 - Deleting the playlist that is on the display does not change the display; it keeps showing it until you publish
   another one.
 - Existing single-playlist setups are migrated on first start: the playlist becomes "Default" and stays on the display.
+
+## Repeat groups
+
+Like the repeat signs on a music sheet: a **repeat group** is a run of consecutive frames played **N times in a row**
+(2 to 255, N counts the plays, so 3 means three plays in total), after which the playlist goes on. The whole playlist
+still loops forever. Frames 1-4 three times, then frame 5 once, then frames 6-7 five times is two groups.
+
+- In the frame properties, **Repeat group**: set *From*, *To* and *Times*, then **Group**. Shift-click a frame in the
+  list to select a range first (it fills *From* / *To*). A grouped frame shows an orange bar, `|:` on the first frame
+  and `:| x3` on the last. Select a grouped frame to change *Times* or **Ungroup**.
+- Groups do not overlap and do not nest. Deleting the first or last frame of a group shrinks it, deleting all of its
+  frames removes it; moving a frame out of the order a group needs drops that group.
+- The loop time shown under the frame list counts the repeats. The card follows the same play order.
+- Frames of a group are all sent and stored once. The repeats are played by the display, so a group does not make
+  the playlist bigger. The playlist id changes when a group changes, so editing a group is re-sent.
 
 ## Text layers: colour tags
 
@@ -230,7 +249,7 @@ undo / redo / save / publish).
 
 ## Limits and notes
 
-- Playlist size is bounded by the device: 1024 frames in firmware, 256 in the editor, plus the flash partition
+- Playlist size is bounded by the device: 1024 frames in firmware, 256 in the editor, plus the flash partition. Repeats do not count as frames
 - A non-admin user can see the card preview (stored templates only) but cannot edit or publish
 - Colour: truncating RGB565 packing, expanded in the preview exactly like the firmware (`(v<<3)|(v>>2)`); no gamma correction
 - `.bdf` / `.pcf` bitmap fonts are not supported, TrueType pixel fonts are
@@ -239,7 +258,7 @@ undo / redo / save / publish).
 
 ```
 uv venv .venv-test --python 3.13 && uv pip install --python .venv-test pytest pillow aiohttp jinja2 paho-mqtt
-.venv-test/bin/python -m pytest tests               # encoder, RLE, renderer, model, fonts
+.venv-test/bin/python -m pytest tests               # encoder, RLE, renderer, model, fonts, and the firmware header run on the host (needs a C++ compiler)
 .venv-test/bin/python dev/server.py 8765            # UI against the real renderer, no HA needed
 dev/e2e/up.sh && .venv-test/bin/python dev/e2e/e2e.py   # real HA + Mosquitto in Docker, ESP simulated
 dev/e2e/down.sh

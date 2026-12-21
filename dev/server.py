@@ -119,13 +119,15 @@ def publish(entry, force=False):
         raws.append((raw, f["duration_ms"]))
         enc.append((e, payload, f["duration_ms"]))
     import random
-    version = encoding.compute_version(raws, W, H, random.getrandbits(32) if force else 0)
+    flags = model.frame_flags(playlist)
+    version = encoding.compute_version(raws, W, H, random.getrandbits(32) if force else 0, flags)
     last_messages = [
-        encoding.build_message(encoding=e, payload=p, version=version, index=i, count=len(enc), duration_ms=ms, width=W, height=H)
+        encoding.build_message(encoding=e, payload=p, version=version, index=i, count=len(enc), duration_ms=ms, width=W, height=H, flags=flags[i])
         for i, (e, p, ms) in enumerate(enc)
     ]
     for m in last_messages:
         encoding.parse_message(m)  # firmware-equivalent validation
+    encoding.check_flags(flags)
     import time
     status.update(version=f"{version:08X}", published_at=time.time(), frames=len(enc), bytes=sum(map(len, last_messages)),
                   encodings=[e for e, _, _ in enc], playlist_id=entry["id"], playlist_name=entry["name"])
@@ -176,8 +178,8 @@ async def handle_ws(request):
             entry = find(msg.get("playlist_id"))
             res = {"width": W, "height": H, "source": msg.get("source", "published"), "playlist_id": entry["id"],
                    "playlist_name": entry["name"], "on_display": entry["id"] == active["id"], "frames": [
-                {"id": f["id"], "duration_ms": f["duration_ms"], **{k: v for k, v in render_frame(f).items() if k in ("png", "errors")}}
-                for f in entry["playlist"]["frames"]]}
+                {"id": f["id"], "duration_ms": f["duration_ms"], "flags": word, **{k: v for k, v in render_frame(f).items() if k in ("png", "errors")}}
+                for f, word in zip(entry["playlist"]["frames"], model.frame_flags(entry["playlist"]))]}
         elif t == "publish":
             entry = find(msg.get("playlist_id"))
             if "playlist" in msg:

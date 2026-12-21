@@ -1,6 +1,8 @@
 """Playlist data model + sanitising (hass-free).
 
-playlist = {"version": 1, "frames": [frame, ...]}
+playlist = {"version": 1, "frames": [frame, ...], "groups": [group, ...]}
+group    = {first: frame id, last: frame id, times: 2..255}   # frames first..last (consecutive) play `times`
+           times in a row, like a repeat sign on a music sheet. No overlap, no nesting. Optional.
 frame    = {id, name, duration_ms, background: "#rrggbb", layers: [layer, ...]}   # layers bottom -> top
 layer    = {id, type: "pixels"|"text", name, visible, ...}
   pixels: png  -> "data:image/png;base64,..." (RGBA, same size as the display, alpha 0/255)
@@ -20,7 +22,7 @@ from typing import Any
 
 from PIL import Image
 
-from .encoding import MAX_FRAMES, MIN_DURATION_MS
+from .encoding import MAX_FRAMES, MAX_REPEAT, MIN_DURATION_MS, MIN_REPEAT, make_flags
 
 DEFAULT_FALLBACK = "--"
 MAX_UI_FRAMES = min(MAX_FRAMES, 256)
@@ -174,7 +176,7 @@ def new_frame(width: int, height: int, name: str = "Frame") -> dict:
 def default_playlist(width: int, height: int) -> dict:
     frame = new_frame(width, height, "Frame 1")
     frame["layers"].append(new_text_layer(width, "Hello"))
-    return {"version": 1, "frames": [frame]}
+    return {"version": 1, "frames": [frame], "groups": []}
 
 
 def normalize_layer(raw: Any, width: int, height: int) -> dict | None:
@@ -278,7 +280,48 @@ def normalize_playlist(raw: Any, width: int, height: int) -> dict:
         frames.append(frame)
     if not frames:
         return default_playlist(width, height)
-    return {"version": 1, "frames": frames}
+    return {"version": 1, "frames": frames, "groups": normalize_groups(raw.get("groups"), frames)}
+
+
+def normalize_groups(raw: Any, frames: list[dict]) -> list[dict]:
+    """Keep the groups that are valid for these frames, in playlist order.
+
+    A group needs two known frames in order, and 2..255 repeats. A group that overlaps one that
+    starts earlier is dropped (no nesting). Frames are referenced by id so moving frames around
+    in the editor does not silently shift a group onto other frames.
+    """
+    position = {f["id"]: i for i, f in enumerate(frames)}
+    found: list[tuple[int, int, int]] = []
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict):
+            continue
+        first, last = position.get(item.get("first")), position.get(item.get("last"))
+        if first is None or last is None or first > last:
+            continue
+        times = _int(item.get("times"), 0, 0, MAX_REPEAT)
+        if times < MIN_REPEAT:
+            continue
+        found.append((first, last, times))
+    groups: list[dict] = []
+    end = -1
+    for first, last, times in sorted(found):
+        if first <= end:
+            continue
+        groups.append({"first": frames[first]["id"], "last": frames[last]["id"], "times": times})
+        end = last
+    return groups
+
+
+def frame_flags(playlist: dict) -> list[int]:
+    """The wire flags word of every frame (see encoding.py), from a normalised playlist."""
+    frames = playlist["frames"]
+    flags = [0] * len(frames)
+    position = {f["id"]: i for i, f in enumerate(frames)}
+    for g in playlist.get("groups") or []:
+        first, last = position[g["first"]], position[g["last"]]
+        flags[first] |= make_flags(True, False)
+        flags[last] |= make_flags(False, True, g["times"])
+    return flags
 
 
 def has_template(text: str) -> bool:

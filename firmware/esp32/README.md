@@ -37,7 +37,13 @@ The wire format is documented at the top of `hub75_playlist.h` and in the main R
   on the side and only replaces the active one when every frame has arrived, then it is saved to flash.
 - The `playlist_version` text sensor publishes the active playlist version as 8 hex digits (`00000000` = nothing
   loaded). The integration compares it with the last published version and resends if they differ.
-- A 10 ms `interval` calls `hub75_playlist::tick()`, which advances frames using each frame's display time.
+- A 10 ms `interval` calls `hub75_playlist::tick()`, which advances frames using each frame's display time. Repeat
+  groups (frame `flags`, see the top of `hub75_playlist.h`) are played by `advance()`: at the frame that ends a group it
+  jumps back to the group's first frame until the repeat count is used up. Malformed groups are logged and ignored.
+- The flags are saved to flash with each frame (they use bytes that were reserved before), so playlists saved by older
+  firmware still load, without groups.
+- `tests/firmware/` builds this header on the host with stubbed ESPHome / ESP-IDF headers and checks the playback order,
+  including a flash save and reload, against `encoding.play_order` (`pytest tests/test_firmware.py`).
 - Frames must not be retained (all frames share one topic).
 - `<topic_prefix>/update` triggers an OTA check and update over HTTP (never publish it retained).
 

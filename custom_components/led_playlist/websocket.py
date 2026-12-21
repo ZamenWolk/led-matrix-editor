@@ -234,7 +234,7 @@ async def ws_preview(hass: HomeAssistant, connection, msg: dict) -> None:
         frames = await display.async_published_preview() if on_display else []
     else:
         frames = [
-            {"id": f["id"], "duration_ms": f["duration_ms"], "png": f["png"], "errors": f["errors"]}
+            {"id": f["id"], "duration_ms": f["duration_ms"], "flags": f["flags"], "png": f["png"], "errors": f["errors"]}
             for f in await display.async_render_playlist(entry["id"])
         ]
     connection.send_result(

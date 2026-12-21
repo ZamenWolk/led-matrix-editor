@@ -4,13 +4,23 @@ One MQTT message per frame. 20-byte big-endian header:
 
     0  u8   format    1
     1  u8   encoding  0 = raw RGB565, 1 = RLE
-    2  u16  flags     0 (reserved)
+    2  u16  flags     repeat group, see below (0 = plain frame)
     4  u32  version   playlist id (never 0)
     8  u16  index     0-based position in the playlist
     10 u16  count     number of frames
     12 u32  ms        display time
     16 u16  width
     18 u16  height
+
+flags (repeat groups, like the repeat signs on a music sheet). A group is a run of consecutive frames
+played `repeat` times in a row, then playback goes on after it:
+
+    bit 0      frame starts a group
+    bit 1      frame ends a group (a one-frame group has both bits)
+    bits 2-7   reserved, 0
+    bits 8-15  repeat count (2..255), on the frame that ends the group; 0 elsewhere
+
+Groups do not overlap and do not nest. The whole playlist loops forever.
 
 then the pixels, row by row from the top-left corner:
 
@@ -32,6 +42,10 @@ HEADER = struct.Struct(">BBHIHHIHH")
 HEADER_BYTES = HEADER.size  # 20
 MAX_FRAMES = 1024  # firmware limit
 MIN_DURATION_MS = 40  # firmware clamps anything lower
+FLAG_GROUP_START = 0x01
+FLAG_GROUP_END = 0x02
+MIN_REPEAT = 2  # a "group" played once is just frames
+MAX_REPEAT = 255
 
 assert HEADER_BYTES == 20
 
@@ -121,15 +135,75 @@ def encode_pixels(raw565: bytes) -> tuple[int, bytes]:
     return ENC_RAW, raw565
 
 
+def make_flags(start: bool, end: bool, repeat: int = 0) -> int:
+    """Flags word of a frame. `repeat` only counts on the frame that ends a group."""
+    flags = (FLAG_GROUP_START if start else 0) | (FLAG_GROUP_END if end else 0)
+    if end:
+        flags |= (repeat & 0xFF) << 8
+    return flags
+
+
+def group_of(flags: int) -> tuple[bool, bool, int]:
+    """(starts a group, ends a group, repeat count) of a flags word."""
+    return bool(flags & FLAG_GROUP_START), bool(flags & FLAG_GROUP_END), flags >> 8
+
+
+def check_flags(flags: list[int]) -> None:
+    """Raise ValueError unless the per-frame flags form valid groups (same rules as the firmware)."""
+    open_at: int | None = None
+    for i, f in enumerate(flags):
+        start, end, repeat = group_of(f)
+        if start:
+            if open_at is not None:
+                raise ValueError(f"frame {i + 1}: group starts inside the group started at frame {open_at + 1}")
+            open_at = i
+        if end:
+            if open_at is None:
+                raise ValueError(f"frame {i + 1}: group ends without a start")
+            if not MIN_REPEAT <= repeat <= MAX_REPEAT:
+                raise ValueError(f"frame {i + 1}: repeat {repeat} is outside {MIN_REPEAT}..{MAX_REPEAT}")
+            open_at = None
+        elif repeat:
+            raise ValueError(f"frame {i + 1}: repeat count on a frame that does not end a group")
+    if open_at is not None:
+        raise ValueError(f"group started at frame {open_at + 1} is never closed")
+
+
+def play_order(flags: list[int]) -> list[int]:
+    """Frame indices in the order one pass of the playlist shows them (reference for the firmware)."""
+    check_flags(flags)
+    order: list[int] = []
+    start: int | None = None  # first frame of the group we are inside, if any
+    for i, f in enumerate(flags):
+        begins, ends, repeat = group_of(f)
+        if begins:
+            start = i
+        if start is None:
+            order.append(i)
+        elif ends:
+            order.extend(list(range(start, i + 1)) * repeat)
+            start = None
+    return order
+
+
 def compute_version(
-    frames: list[tuple[bytes, int]], width: int, height: int, salt: int = 0
+    frames: list[tuple[bytes, int]],
+    width: int,
+    height: int,
+    salt: int = 0,
+    flags: list[int] | None = None,
 ) -> int:
     """Content-derived playlist id: identical content gives an identical (non-zero) version,
-    so the firmware ignores a redundant resend. `salt` forces a new id for the same content."""
+    so the firmware ignores a redundant resend. `salt` forces a new id for the same content.
+    `flags` (per frame, see the module doc) are part of the content; a playlist without groups
+    keeps the id it had before groups existed."""
     crc = zlib.crc32(struct.pack(">HHHI", width, height, len(frames), salt & 0xFFFFFFFF))
-    for raw, ms in frames:
+    grouped = bool(flags) and any(flags)
+    for i, (raw, ms) in enumerate(frames):
         crc = zlib.crc32(struct.pack(">I", ms), crc)
         crc = zlib.crc32(raw, crc)
+        if grouped:
+            crc = zlib.crc32(struct.pack(">H", flags[i]), crc)
     return crc or 1
 
 
@@ -143,10 +217,11 @@ def build_message(
     duration_ms: int,
     width: int,
     height: int,
+    flags: int = 0,
 ) -> bytes:
     return (
         HEADER.pack(
-            FORMAT_VERSION, encoding, 0, version, index, count, duration_ms, width, height
+            FORMAT_VERSION, encoding, flags, version, index, count, duration_ms, width, height
         )
         + payload
     )
@@ -171,6 +246,9 @@ def parse_message(msg: bytes) -> dict:
         "format": fmt,
         "encoding": enc,
         "flags": flags,
+        "group_start": group_of(flags)[0],
+        "group_end": group_of(flags)[1],
+        "repeat": group_of(flags)[2],
         "version": version,
         "index": index,
         "count": count,

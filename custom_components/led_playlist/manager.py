@@ -64,6 +64,10 @@ class Published:
     frames: list[tuple[int, bytes, int]] = field(default_factory=list)  # (encoding, payload, duration_ms)
     playlist_id: str | None = None  # which saved playlist this came from (None: stored before playlists existed)
     playlist_name: str | None = None
+    flags: list[int] = field(default_factory=list)  # repeat groups, one word per frame (empty: none)
+
+    def flags_of(self, index: int) -> int:
+        return self.flags[index] if index < len(self.flags) else 0
 
     @property
     def size_bytes(self) -> int:
@@ -78,7 +82,8 @@ class Published:
             "playlist_id": self.playlist_id,
             "playlist_name": self.playlist_name,
             "frames": [
-                {"enc": e, "ms": ms, "payload": base64.b64encode(p).decode()} for e, p, ms in self.frames
+                {"enc": e, "ms": ms, "payload": base64.b64encode(p).decode(), **({"flags": self.flags_of(i)} if self.flags_of(i) else {})}
+                for i, (e, p, ms) in enumerate(self.frames)
             ],
         }
 
@@ -95,6 +100,7 @@ class Published:
                 ],
                 playlist_id=data.get("playlist_id") if isinstance(data.get("playlist_id"), str) else None,
                 playlist_name=data.get("playlist_name") if isinstance(data.get("playlist_name"), str) else None,
+                flags=[int(f.get("flags", 0)) for f in data["frames"]],
             )
         except (KeyError, TypeError, ValueError):
             return None
@@ -385,10 +391,13 @@ class LedDisplay:
 
     async def async_render_playlist(self, ref: Any = None) -> list[dict[str, Any]]:
         """A saved playlist with templates as of now (draft; may differ from what is on the display)."""
+        playlist = self.find(ref)["playlist"]
+        flags = model.frame_flags(playlist)
         frames = []
-        for frame in self.find(ref)["playlist"]["frames"]:
+        for frame, word in zip(playlist["frames"], flags, strict=True):
             frames.append(
-                {"id": frame["id"], "duration_ms": frame["duration_ms"], **await self.async_render_frame(frame)}
+                {"id": frame["id"], "duration_ms": frame["duration_ms"], "flags": word,
+                 **await self.async_render_frame(frame)}
             )
         return frames
 
@@ -403,13 +412,14 @@ class LedDisplay:
             for index, (enc, payload, ms) in enumerate(pub.frames):
                 raw = payload if enc == encoding.ENC_RAW else encoding.rle_decode(payload, pub.width * pub.height)
                 img = renderer.device_view(raw, (pub.width, pub.height))
-                out.append({"id": str(index), "duration_ms": ms, "png": renderer.png_data_uri(img), "errors": {}})
+                out.append({"id": str(index), "duration_ms": ms, "flags": pub.flags_of(index),
+                            "png": renderer.png_data_uri(img), "errors": {}})
             return out
 
         return await self.hass.async_add_executor_job(_decode)
 
     def _build(
-        self, frames: list[dict], texts: list[dict[str, str]], salt: int
+        self, frames: list[dict], texts: list[dict[str, str]], salt: int, flags: list[int] | None = None
     ) -> tuple[int, list[tuple[int, bytes, int]], list[str]]:
         """Executor: render + encode. Returns (version, [(encoding, payload, duration)], image warnings)."""
         raws: list[tuple[bytes, int]] = []
@@ -426,7 +436,7 @@ class LedDisplay:
             raw, enc, payload = renderer.encode_frame_for_device(img)
             raws.append((raw, frame["duration_ms"]))
             encoded.append((enc, payload, frame["duration_ms"]))
-        version = encoding.compute_version(raws, self.width, self.height, salt)
+        version = encoding.compute_version(raws, self.width, self.height, salt, flags)
         return version, encoded, problems
 
     # -------------------------------------------------------------- publish
@@ -439,7 +449,7 @@ class LedDisplay:
         for index, (enc, payload, duration) in enumerate(pub.frames):
             message = encoding.build_message(
                 encoding=enc, payload=payload, version=pub.version, index=index, count=count,
-                duration_ms=duration, width=pub.width, height=pub.height,
+                duration_ms=duration, width=pub.width, height=pub.height, flags=pub.flags_of(index),
             )
             # retain=False on purpose: all frames share one topic, a retained message would only
             # ever hold the last frame. The ESP persists the playlist in flash instead.
@@ -484,8 +494,9 @@ class LedDisplay:
                 _LOGGER.warning("%s", w)
 
             salt = random.getrandbits(32) if force else 0
+            flags = model.frame_flags(entry["playlist"])
             version, encoded, image_problems = await self.hass.async_add_executor_job(
-                self._build, frames, texts, salt
+                self._build, frames, texts, salt, flags
             )
             for w in image_problems:
                 _LOGGER.warning("%s", w)
@@ -504,6 +515,7 @@ class LedDisplay:
             pub = Published(
                 version, time.time(), self.width, self.height, encoded,
                 playlist_id=entry["id"], playlist_name=entry["name"],
+                flags=flags if any(flags) else [],
             )
             await self._send(pub)
             self.published = pub

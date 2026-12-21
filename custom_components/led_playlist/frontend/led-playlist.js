@@ -9,6 +9,29 @@ const uid = () => Math.random().toString(36).slice(2, 14);
 const esc = (s) =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+// Repeat groups ("repeat signs"): consecutive frames played `times` in a row (2..255), then playback goes on.
+// Wire flags (see encoding.py): bit 0 = frame starts a group, bit 1 = ends it, high byte = repeat count on the end frame.
+const MIN_REPEAT = 2, MAX_REPEAT = 255;
+function spansFromFlags(frames) {
+  const spans = []; let a = null;
+  frames.forEach((f, i) => {
+    const w = f.flags || 0;
+    if (w & 1) a = i;
+    if ((w & 2) && a !== null) { spans.push({ a, b: i, times: w >> 8 }); a = null; }
+  });
+  return spans;
+}
+// Frame indices in the order one pass of the playlist shows them. spans: [{a, b, times}], sorted, no overlap.
+function playOrder(n, spans) {
+  const order = []; let i = 0;
+  for (const g of spans) {
+    while (i < g.a) order.push(i++);
+    for (let k = 0; k < g.times; k++) for (let j = g.a; j <= g.b; j++) order.push(j);
+    i = g.b + 1;
+  }
+  while (i < n) order.push(i++);
+  return order;
+}
 const hex2rgb = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
 const rgb2hex = (r, g, b) => "#" + [r, g, b].map((v) => v.toString(16).padStart(2, "0")).join("");
 const loadImage = (src) =>
@@ -214,6 +237,11 @@ class LedPlaylistPanel extends HTMLElement {
       #props { border-left:1px solid var(--divider-color); }
       .frame { border:2px solid transparent; border-radius:8px; padding:4px; cursor:pointer; background:var(--card-background-color); }
       .frame.sel { border-color:var(--primary-color); }
+      .frame { position:relative; }
+      .frame.inrange { background:color-mix(in srgb, var(--primary-color) 18%, var(--card-background-color)); }
+      .frame.ingroup { border-left:5px solid var(--accent-color,#f60); border-radius:2px 8px 8px 2px; }
+      .frame.ingroup.gfirst { border-top-left-radius:8px; } .frame.ingroup.glast { border-bottom-left-radius:8px; }
+      .frame .rep { position:absolute; top:8px; right:8px; background:var(--accent-color,#f60); color:#fff; font-size:12px; font-weight:600; border-radius:10px; padding:0 7px; line-height:18px; }
       .frame.dragover { border-top-color:var(--accent-color,#f60); }
       .frame img { width:100%; display:block; border-radius:4px; background:#000; aspect-ratio:2/1; image-rendering:pixelated; }
       .frame .cap { font-size:12px; color:var(--secondary-text-color); display:flex; justify-content:space-between; padding:2px 2px 0; }
@@ -429,7 +457,7 @@ class LedPlaylistPanel extends HTMLElement {
     $("zoom").onchange = (e) => { this.zoom = e.target.value; this._applyZoom(); };
     for (const q of ["(max-width:900px)", SIDE_BY_SIDE]) window.matchMedia(q).addEventListener("change", () => this._applyZoom()); // rotate / resize
     $("swatches").addEventListener("click", (e) => { const s = e.target.closest("[data-c]"); if (s) this._setColor(s.dataset.c, true); });
-    $("frames").addEventListener("click", (e) => { const f = e.target.closest("[data-i]"); if (f) this._selectFrame(Number(f.dataset.i)); });
+    $("frames").addEventListener("click", (e) => { const f = e.target.closest("[data-i]"); if (f) this._selectFrame(Number(f.dataset.i), false, e.shiftKey); });
     this._bindDrag();
     this._bindCanvas();
     this._bindProps();
@@ -603,8 +631,46 @@ class LedPlaylistPanel extends HTMLElement {
     return this._addLayer("pixels", true);
   }
 
+  /* --------------------------------------------------------------- repeat groups */
+  _groups() { return (this.playlist.groups ||= []); }
+  // Groups as frame index spans [{a, b, times, g}], in playlist order. Invalid ones are not returned.
+  _spans() {
+    const pos = new Map(this.playlist.frames.map((f, i) => [f.id, i]));
+    const spans = [];
+    for (const g of this._groups()) {
+      const a = pos.get(g.first), b = pos.get(g.last);
+      if (a === undefined || b === undefined || a > b || !(g.times >= MIN_REPEAT)) continue;
+      spans.push({ a, b, times: Math.min(MAX_REPEAT, Math.round(g.times)), g });
+    }
+    spans.sort((x, y) => x.a - y.a);
+    const kept = [];
+    for (const s of spans) if (!kept.length || s.a > kept[kept.length - 1].b) kept.push(s); // an overlapping group is dropped
+    return kept;
+  }
+  _spanAt(i) { return this._spans().find((s) => i >= s.a && i <= s.b); }
+  // Drop the groups that stopped making sense (a frame was deleted or moved out of order, or two overlap).
+  _fixGroups() { this.playlist.groups = this._spans().map((s) => s.g); }
+  _makeGroup(a, b, times) {
+    if (!(a >= 0 && b < this.playlist.frames.length && a <= b)) { this._status("Pick an existing range of frames", "err"); return; }
+    if (this._spans().some((s) => a <= s.b && b >= s.a)) { this._status("Those frames are already in a repeat group", "err"); return; }
+    this._pushUndo();
+    const fr = this.playlist.frames;
+    this._groups().push({ first: fr[a].id, last: fr[b].id, times: clamp(Math.round(times) || MIN_REPEAT, MIN_REPEAT, MAX_REPEAT) });
+    this._fixGroups();
+    this.rangeFrom = null;
+    this._setDirty(true);
+    this._renderFrames(); this._renderFrameProps();
+  }
+  _ungroup(g) {
+    this._pushUndo();
+    this.playlist.groups = this._groups().filter((x) => x !== g);
+    this._setDirty(true);
+    this._renderFrames(); this._renderFrameProps();
+  }
+
   /* --------------------------------------------------------------- frames */
-  async _selectFrame(i, keepLayer = false) {
+  async _selectFrame(i, keepLayer = false, extend = false) {
+    this.rangeFrom = extend ? (this.rangeFrom ?? this.frameIdx) : null; // shift-click: the range for a new repeat group
     this._syncPixels();
     this.frameIdx = clamp(i, 0, this.playlist.frames.length - 1);
     const f = this.frame;
@@ -642,7 +708,14 @@ class LedPlaylistPanel extends HTMLElement {
   _delFrame() {
     if (this.playlist.frames.length < 2) { this._status("A playlist needs at least one frame", "err"); return; }
     this._pushUndo();
+    const gone = this.frame.id, fr = this.playlist.frames;
+    for (const g of this._groups()) { // a group follows its remaining frames; one without any disappears
+      if (g.first === gone && g.last === gone) g.times = 0;
+      else if (g.first === gone) g.first = fr[this.frameIdx + 1].id;
+      else if (g.last === gone) g.last = fr[this.frameIdx - 1].id;
+    }
     this.playlist.frames.splice(this.frameIdx, 1);
+    this._fixGroups();
     this._setDirty(true);
     this._selectFrame(Math.min(this.frameIdx, this.playlist.frames.length - 1));
   }
@@ -652,19 +725,27 @@ class LedPlaylistPanel extends HTMLElement {
     this._pushUndo();
     const [f] = this.playlist.frames.splice(from, 1);
     this.playlist.frames.splice(to, 0, f);
+    this._fixGroups();
     this.frameIdx = to;
     this._setDirty(true);
     this._renderFrames(); this._renderFrameProps();
   }
   _renderFrames() {
     const fr = this.playlist.frames;
-    this.$("frames").innerHTML = fr.map((f, i) => `
-      <div class="frame ${i === this.frameIdx ? "sel" : ""}" data-i="${i}" draggable="true">
-        <img ${this.thumbs[f.id] ? `src="${this.thumbs[f.id]}"` : ""} alt="">
+    const spans = this._spans();
+    const lo = this.rangeFrom == null ? -1 : Math.min(this.rangeFrom, this.frameIdx), hi = this.rangeFrom == null ? -1 : Math.max(this.rangeFrom, this.frameIdx);
+    this.$("frames").innerHTML = fr.map((f, i) => {
+      const g = spans.find((s) => i >= s.a && i <= s.b);
+      const cls = [i === this.frameIdx ? "sel" : "", i >= lo && i <= hi && lo !== hi ? "inrange" : "", g ? "ingroup" : "", g && i === g.a ? "gfirst" : "", g && i === g.b ? "glast" : ""].join(" ");
+      const tag = g && i === g.b ? `<span class="rep" title="This group of frames plays ${g.times} times in a row">:| &times;${g.times}</span>` : g && i === g.a ? `<span class="rep" title="Start of a repeat group">|:</span>` : "";
+      return `
+      <div class="frame ${cls}" data-i="${i}" draggable="true">
+        <img ${this.thumbs[f.id] ? `src="${this.thumbs[f.id]}"` : ""} alt="">${tag}
         <div class="cap"><span>${i + 1}. ${esc(f.name)}</span><span>${(f.duration_ms / 1000).toFixed(f.duration_ms % 1000 ? 2 : 0)}s</span></div>
-      </div>`).join("");
-    const total = fr.reduce((a, f) => a + f.duration_ms, 0);
-    this.$("loopInfo").textContent = `${fr.length} frame(s), loop ${(total / 1000).toFixed(1)} s`;
+      </div>`;
+    }).join("");
+    const total = playOrder(fr.length, spans).reduce((a, i) => a + fr[i].duration_ms, 0);
+    this.$("loopInfo").textContent = `${fr.length} frame(s)${spans.length ? `, ${spans.length} repeat group(s)` : ""}, loop ${(total / 1000).toFixed(1)} s`;
   }
   _bindDrag() {
     const list = this.$("frames");
@@ -702,6 +783,27 @@ class LedPlaylistPanel extends HTMLElement {
       <div class="row">
         <label class="inline">Background <input type="color" data-scope="frame" data-k="background" value="${f.background}"></label>
         <button data-act="allDur" title="Use this display time for every frame">Time to all</button>
+      </div>
+      ${this._groupProps()}`;
+  }
+  _groupProps() {
+    const n = this.playlist.frames.length, g = this._spanAt(this.frameIdx);
+    if (g) {
+      return `<h4>Repeat group</h4>
+      <div class="row">
+        <span class="hint" style="flex:2">Frames ${g.a + 1} to ${g.b + 1} play in a row, then the playlist goes on.</span>
+        <label>Times<input type="number" min="${MIN_REPEAT}" max="${MAX_REPEAT}" step="1" data-scope="group" data-k="times" value="${g.times}"></label>
+        <button data-act="ungroup" title="Play these frames once again">Ungroup</button>
+      </div>`;
+    }
+    const a = this.rangeFrom == null ? this.frameIdx : Math.min(this.rangeFrom, this.frameIdx);
+    const b = this.rangeFrom == null ? Math.min(this.frameIdx + 1, n - 1) : Math.max(this.rangeFrom, this.frameIdx);
+    return `<h4>Repeat group</h4>
+      <div class="row">
+        <label>From<input type="number" id="grpFrom" min="1" max="${n}" step="1" value="${a + 1}"></label>
+        <label>To<input type="number" id="grpTo" min="1" max="${n}" step="1" value="${b + 1}"></label>
+        <label>Times<input type="number" id="grpTimes" min="${MIN_REPEAT}" max="${MAX_REPEAT}" step="1" value="2"></label>
+        <button data-act="group" title="Play frames From to To in a row, Times times, then go on (like a repeat sign on a music sheet). Shift-click frames to pick the range.">Group</button>
       </div>`;
   }
   _renderLayers() {
@@ -937,6 +1039,13 @@ class LedPlaylistPanel extends HTMLElement {
       }
       const scope = t.dataset?.scope;
       if (!scope) return;
+      if (scope === "group") {
+        const g = this._spanAt(this.frameIdx)?.g;
+        if (!g || Number.isNaN(t.valueAsNumber)) return;
+        this._mutate(`group:${g.first}:times`, () => { g.times = clamp(Math.round(t.valueAsNumber), MIN_REPEAT, MAX_REPEAT); });
+        this._renderFrames();
+        return;
+      }
       const obj = scope === "frame" ? this.frame : this.layer;
       if (!obj) return;
       let k = t.dataset.k;
@@ -960,6 +1069,8 @@ class LedPlaylistPanel extends HTMLElement {
       if (row) return this._layerAction(row.dataset.id, b.dataset.act, true) ;
       switch (b.dataset.act) {
         case "allDur": this._mutate("alldur", () => this.playlist.frames.forEach((f) => (f.duration_ms = this.frame.duration_ms))); this._renderFrames(); break;
+        case "group": this._makeGroup(Number(this.$("grpFrom").value) - 1, Number(this.$("grpTo").value) - 1, Number(this.$("grpTimes").value)); break;
+        case "ungroup": { const g = this._spanAt(this.frameIdx)?.g; if (g) this._ungroup(g); break; }
         case "clearLayer": this._clearLayer(); break;
         case "toggleRoles": this._showRoles = !this._showRoles; this._renderLayerProps(); break;
         case "resetSrc": { const l = this.layer; if (l?.recolor && b.dataset.src in l.recolor) { this._mutate(`recolor:${l.id}:${b.dataset.src}`, () => { delete l.recolor[b.dataset.src]; }); this._renderRecolor(); } break; }
@@ -1454,6 +1565,7 @@ class LedPlaylistCard extends HTMLElement {
     super();
     this.attachShadow({ mode: "open" });
     this._frames = [];
+    this._order = [];
     this._i = 0;
     this._timers = [];
     this._hass = null;
@@ -1503,7 +1615,7 @@ class LedPlaylistCard extends HTMLElement {
       this._w = r.width; this._h = r.height;
       this._plName = r.playlist_name;
       if (!r.frames.length) {
-        this._frames = [];
+        this._frames = []; this._order = [];
         this.shadowRoot.getElementById("info").textContent = r.source === "published" && r.published_at && r.on_display === false
           ? `"${r.playlist_name}" is not on the display (showing: ${r.displayed_playlist || "unknown"})`
           : "Nothing published yet";
@@ -1515,26 +1627,27 @@ class LedPlaylistCard extends HTMLElement {
       this._frames = await Promise.all(r.frames.map(async (f) => {
         const c = document.createElement("canvas"); c.width = r.width; c.height = r.height;
         c.getContext("2d").drawImage(await loadImage(f.png), 0, 0);
-        return { c, ms: f.duration_ms, errors: Object.keys(f.errors || {}).length };
+        return { c, ms: f.duration_ms, errors: Object.keys(f.errors || {}).length, flags: f.flags || 0 };
       }));
+      this._order = playOrder(this._frames.length, spansFromFlags(this._frames)); // repeat groups unrolled
       this.shadowRoot.getElementById("cv").style.aspectRatio = `${r.width} / ${r.height}`;
       if (!this._shown) this._cycle();
     } catch (e) { this.shadowRoot.getElementById("info").textContent = errText(e); }
   }
   _cycle() {
-    if (!this._frames.length || this._shown) return;
+    if (!this._order.length || this._shown) return;
     this._shown = true;
     const step = () => {
-      if (!this.isConnected || !this._frames.length) { this._shown = false; return; }
-      if (this._i >= this._frames.length) this._i = 0;
-      const f = this._frames[this._i];
+      if (!this.isConnected || !this._order.length) { this._shown = false; return; }
+      if (this._i >= this._order.length) this._i = 0;
+      const idx = this._order[this._i], f = this._frames[idx];
       const cv = this.shadowRoot.getElementById("cv");
       const css = cv.getBoundingClientRect().width || 400;
       const scale = clamp(Math.round((css * (window.devicePixelRatio || 1)) / this._w), 2, 10);
       paintDisplay(cv, f.c, this._w, this._h, { led: this._config.led, scale });
-      this.shadowRoot.getElementById("info").textContent = `Frame ${this._i + 1}/${this._frames.length}${f.errors ? " (template error)" : ""}${this._config.source === "draft" ? " (draft)" : this._published_at ? " | published " + new Date(this._published_at * 1000).toLocaleString() : ""}${this._plName ? " | " + this._plName : ""}`;
+      this.shadowRoot.getElementById("info").textContent = `Frame ${idx + 1}/${this._frames.length}${f.errors ? " (template error)" : ""}${this._config.source === "draft" ? " (draft)" : this._published_at ? " | published " + new Date(this._published_at * 1000).toLocaleString() : ""}${this._plName ? " | " + this._plName : ""}`;
       this._i++;
-      this._later(step, Math.max(50, f.ms));
+      this._later(step, Math.max(40, f.ms));
     };
     step();
   }
