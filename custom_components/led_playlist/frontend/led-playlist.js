@@ -697,7 +697,7 @@ class LedPlaylistPanel extends HTMLElement {
       <h4>Frame</h4>
       <div class="row">
         <label style="flex:2">Name<input type="text" data-scope="frame" data-k="name" value="${esc(f.name)}"></label>
-        <label>Time (s)<input type="number" min="0.05" max="3600" step="0.05" data-scope="frame" data-k="duration_s" value="${f.duration_ms / 1000}"></label>
+        <label>Time (s)<input type="number" min="0.04" max="3600" step="0.05" data-scope="frame" data-k="duration_s" value="${f.duration_ms / 1000}"></label>
       </div>
       <div class="row">
         <label class="inline">Background <input type="color" data-scope="frame" data-k="background" value="${f.background}"></label>
@@ -942,7 +942,7 @@ class LedPlaylistPanel extends HTMLElement {
       let k = t.dataset.k;
       let v = t.type === "checkbox" ? t.checked : t.type === "number" ? t.valueAsNumber : t.value;
       if (t.type === "number" && Number.isNaN(v)) return;
-      if (k === "duration_s") { k = "duration_ms"; v = Math.max(50, Math.round(v * 1000)); }
+      if (k === "duration_s") { k = "duration_ms"; v = Math.max(40, Math.round(v * 1000)); }
       this._mutate(`${scope}:${obj.id}:${k}`, () => { obj[k] = v; });
       if (k === "name" || k === "duration_ms") { this._renderFrames(); this._renderLayers(); }
       if (obj.type === "image" && k === "fit") {

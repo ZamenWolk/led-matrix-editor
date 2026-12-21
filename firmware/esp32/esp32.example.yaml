@@ -1,0 +1,159 @@
+# Example ESPHome config for the LED Playlist display (ESP32-S3 + HUB75 128x64 panel + SIM7670 4G modem).
+# Secrets are read from ESPHome's secrets.yaml (see README.md next to this file).
+# Adapt the placeholders: broker, OTA host, APN, pins.
+
+substitutions:
+  friendly_name: led-matrix
+  ota_auth: !secret led_matrix_ota_auth
+
+esphome:
+  name: led-matrix
+  friendly_name: ${friendly_name}
+  includes:
+    - hub75/hub75_playlist.h
+  on_boot:
+    - priority: -100
+      then:
+        - lambda: 'hub75_playlist::load_saved();'
+        - component.update: display_hub75_1
+        - component.update: playlist_version
+    - priority: 800
+      then:
+        - lambda: 'App.set_loop_interval(5);'
+
+time:
+  - platform: sntp
+    timezone: Europe/Paris
+    update_interval: 2h
+          
+esp32:
+  variant: ESP32S3
+  framework:
+    type: esp-idf
+  flash_size: 8MB
+  partitions: hub75/partitions.csv
+
+psram:
+  mode: quad            # "octal" if your module is an R8 variant (e.g. N16R8)
+
+logger:
+  level: DEBUG          # ceiling, compiled in
+  initial_level: INFO   # what you get after each boot
+
+network:
+
+modem:
+  model: SIM7670
+  apn: your-apn   # your SIM provider's APN
+  rx_pin: GPIO16
+  tx_pin: GPIO17
+
+mqtt:
+  broker: your-broker.example.com
+  port: 8883
+  tls: true             # port 8883 alone does not switch TLS on
+  # skip_cert_cn_check: true   # only if TLS fails on the certificate name check
+  username: !secret led_matrix_mqtt_user
+  password: !secret led_matrix_mqtt_pass
+  keepalive: 120s
+  topic_prefix: matrice-led
+  max_payload_size: 32kB
+  log_topic:
+    level: DEBUG        # effective level = the "Log level" select (INFO after boot)
+    topic: matrice-led/logs
+  on_connect:
+    then:
+      # Report the playlist on the sensor's own topic (hex), which is what
+      # the led_playlist integration reads (its "Version report topic").
+      - component.update: playlist_version
+  on_message:
+    - topic: matrice-led/update      # never publish this one as retained
+      then:
+        - update.check: update_http_request_1
+        - wait_until:
+            condition:
+              update.is_available: update_http_request_1
+            timeout: 15s
+        - update.perform:
+            id: update_http_request_1
+            force_update: true
+    - topic: matrice-led/image
+      qos: 1
+      then:
+        - if:
+            condition:
+              lambda: 'return hub75_playlist::on_frame(x);'
+            then:
+              - component.update: display_hub75_1
+              - component.update: playlist_version
+              - lambda: 'hub75_playlist::save_active();'
+
+interval:
+  - interval: 10ms
+    then:
+      - lambda: |-
+          if (hub75_playlist::tick()) id(display_hub75_1).update();
+
+http_request:
+
+ota:
+  - platform: http_request
+    id: ota_http_request_1
+
+update:
+  - platform: http_request
+    name: Managed Updates via HTTP Request
+    id: update_http_request_1
+    source: https://${ota_auth}@ha.example.com/fw/${friendly_name}/manifest.json
+    device_class: firmware
+    update_interval: 24h    # each check is a TLS handshake over 4G; MQTT can trigger one anytime
+
+text_sensor:
+  - platform: template
+    id: playlist_version
+    name: "Playlist version"
+    icon: mdi:playlist-play
+    entity_category: diagnostic
+    update_interval: never
+    lambda: |-
+      char buf[9];
+      snprintf(buf, sizeof(buf), "%08X", (unsigned) hub75_playlist::active.version);
+      return std::string(buf);
+  - platform: version
+    name: "Version"
+  - platform: uptime
+    name: "Uptime"
+    update_interval: 10min
+  - platform: modem
+    network_type:
+      name: Network Type
+      filters:
+      - throttle: 10min
+
+select:
+  - platform: logger
+    name: Log level
+
+sensor:
+  - platform: internal_temperature
+    name: Internal Temperature
+    update_interval: 5min
+  - platform: modem
+    ber:
+      name: Ber
+      filters:
+      - throttle: 10min
+    rssi:
+      name: Rssi
+      filters:
+      - throttle: 10min
+
+display:
+  - platform: hub75
+    id: display_hub75_1
+    board: adafruit-matrix-portal-s3   # check these preset pins match your wiring and avoid GPIO16/17
+    panel_width: 128
+    panel_height: 64
+    update_interval: never
+    lambda: |-
+      hub75_playlist::draw(it);

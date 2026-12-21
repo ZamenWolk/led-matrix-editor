@@ -70,6 +70,12 @@ Pixels are big-endian RGB565 (raw), or PackBits over 16-bit pixels (RLE); whiche
 The playlist version is a CRC of the content (never 0), so an unchanged playlist is never re-sent, and an
 identical resend is ignored by the display. `led_playlist.publish` with `force: true` salts the version.
 
+## ESP32 firmware
+
+The matching ESPHome firmware (HUB75 panel on an ESP32-S3, frames received over MQTT, playlist saved to flash) is in
+[`firmware/esp32/`](firmware/esp32/README.md): `hub75_playlist.h` plus an example YAML with placeholders for the
+broker, OTA host and secrets.
+
 ## Lovelace card
 
 Loaded automatically on every dashboard (no resource to add).

@@ -31,7 +31,7 @@ ENC_RLE = 1
 HEADER = struct.Struct(">BBHIHHIHH")
 HEADER_BYTES = HEADER.size  # 20
 MAX_FRAMES = 1024  # firmware limit
-MIN_DURATION_MS = 50  # firmware clamps anything lower
+MIN_DURATION_MS = 40  # firmware clamps anything lower
 
 assert HEADER_BYTES == 20
 
