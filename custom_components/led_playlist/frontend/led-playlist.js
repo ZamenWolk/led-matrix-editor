@@ -276,6 +276,9 @@ class LedPlaylistPanel extends HTMLElement {
       .chips { display:flex; flex-wrap:wrap; gap:4px; } .chips button { font-size:11px; padding:2px 6px; font-family:monospace; }
       dialog { border:1px solid var(--divider-color); border-radius:12px; background:var(--card-background-color); color:var(--primary-text-color); width:min(560px,92vw); }
       dialog::backdrop { background:rgba(0,0,0,.45); }
+      #playDlg { width:min(1060px,96vw); padding:12px; }
+      #playCv { display:block; width:100%; max-height:70vh; object-fit:contain; background:#000; border-radius:6px; }
+      #playBar { width:100%; height:4px; margin:6px 0; background:var(--divider-color); } #playBar div { height:100%; width:0; background:var(--primary-color); }
       table { width:100%; border-collapse:collapse; font-size:13px; } td, th { text-align:left; padding:3px 6px; border-bottom:1px solid var(--divider-color); }
       /* Tablets and phones: one column. The preview stays pinned at the top while the rest scrolls underneath,
          so what you edit is always in view. */
@@ -358,6 +361,7 @@ class LedPlaylistPanel extends HTMLElement {
         <span id="status"></span>
         <button id="undo" title="Undo (Ctrl+Z)"><span class="wide">Undo</span><span class="short">&#8630;</span></button>
         <button id="redo" title="Redo (Ctrl+Y)"><span class="wide">Redo</span><span class="short">&#8631;</span></button>
+        <button id="play" title="Play the playlist with its real timings, unsaved edits included">&#9654;<span class="wide"> Preview</span></button>
         <button id="save">Save</button>
         <button id="publish" class="primary" title="Save, render and send to the display over MQTT"><span class="wide">Save &amp; publish</span><span class="short">Publish</span></button>
       </header>
@@ -404,6 +408,7 @@ class LedPlaylistPanel extends HTMLElement {
       <dialog id="fontDlg"></dialog>
       <dialog id="imgDlg"></dialog>
       <dialog id="plDlg"></dialog>
+      <dialog id="playDlg"></dialog>
       <datalist id="ents"></datalist>
     </div>`;
     // the side-by-side layout sizes its left column from the height the header ends up with
@@ -426,6 +431,8 @@ class LedPlaylistPanel extends HTMLElement {
     $("undo").onclick = () => this._undo();
     $("redo").onclick = () => this._redo();
     $("save").onclick = () => this._save();
+    $("play").onclick = () => this._openPlayer();
+    $("playDlg").addEventListener("close", () => this._closePlayer());
     $("publish").onclick = (e) => this._publish(e.shiftKey);
     $("addFrame").onclick = () => this._addFrame();
     $("dupFrame").onclick = () => this._dupFrame();
@@ -1322,6 +1329,11 @@ class LedPlaylistPanel extends HTMLElement {
     for (const k of ["x", "y"]) { const i = this.shadowRoot.querySelector(`#layerProps [data-k="${k}"]`); if (i) i.value = l[k]; }
   }
   _key(e) {
+    if (this.$("playDlg").open) { // the player owns the keyboard: no shortcut may edit what is behind it
+      const act = { " ": "toggle", ArrowLeft: "prev", ArrowRight: "next" }[e.key];
+      if (act && !(e.key === " " && e.composedPath()[0]?.tagName === "BUTTON")) { e.preventDefault(); this._player?.[act](); }
+      return;
+    }
     const path = e.composedPath();
     const typing = path.some((n) => n.tagName === "INPUT" || n.tagName === "TEXTAREA" || n.tagName === "SELECT");
     if ((e.ctrlKey || e.metaKey) && !typing) {
@@ -1341,6 +1353,85 @@ class LedPlaylistPanel extends HTMLElement {
       this._mutate(`nudge:${l.id}`, () => { l.x += d[0] * s; l.y += d[1] * s; });
       this._syncXY(l);
     }
+  }
+
+  /* ---------------------------------------------------------------- player */
+  /** Animate the playlist as the panel plays it: every frame for its display time, repeat groups unrolled, looping. */
+  async _openPlayer() {
+    const dlg = this.$("playDlg");
+    if (dlg.open) return;
+    dlg.innerHTML = `<canvas id="playCv"></canvas><div id="playBar"><div></div></div>
+      <div class="row">
+        <button id="playPrev" title="Previous frame (Left)">&#9198;</button><button id="playToggle" class="primary" title="Play / pause (Space)">Pause</button><button id="playNext" title="Next frame (Right)">&#9197;</button>
+        <span class="hint grow" id="playInfo">Rendering…</span><button id="playClose">Close</button>
+      </div>`;
+    const q = (id) => dlg.querySelector("#" + id);
+    q("playClose").onclick = () => dlg.close();
+    dlg.showModal();
+    const token = (this._playToken = (this._playToken || 0) + 1);
+    this._syncPixels();
+    const { w, h } = this, frames = this.playlist.frames, shots = [];
+    let warnings = 0;
+    try {
+      for (const [i, f] of frames.entries()) {
+        q("playInfo").textContent = `Rendering frame ${i + 1}/${frames.length}…`;
+        await this._ensurePixelCanvases(f);
+        this._syncPixels();
+        const r = await this._ws("render_frame", { entry_id: this.entryId, frame: f });
+        const src = document.createElement("canvas"); src.width = w; src.height = h;
+        src.getContext("2d").drawImage(await loadImage(r.png), 0, 0);
+        if (token !== this._playToken) return; // closed or reopened meanwhile
+        const shot = document.createElement("canvas"); // drawn once: round LEDs are too slow to redraw every 40 ms
+        paintDisplay(shot, src, w, h, { led: this.led, grid: this.grid });
+        shots.push(shot);
+        if (Object.keys(r.errors || {}).length) warnings++;
+      }
+    } catch (e) { if (token === this._playToken) q("playInfo").textContent = "Preview failed: " + errText(e); return; }
+
+    const order = playOrder(frames.length, this._spans());
+    const ms = order.map((i) => Math.max(40, frames[i].duration_ms));
+    const starts = []; let total = 0;
+    for (const d of ms) { starts.push(total); total += d; }
+    const cv = q("playCv"), bar = q("playBar").firstChild;
+    cv.width = shots[0].width; cv.height = shots[0].height;
+    let pos = 0, playing = true, since = performance.now(), done = 0; // done: ms of the current frame already played
+    const show = () => {
+      const i = order[pos];
+      cv.getContext("2d").drawImage(shots[i], 0, 0);
+      q("playInfo").textContent = `Frame ${i + 1}/${frames.length} "${frames[i].name}", ${ms[pos] / 1000} s | loop ${(total / 1000).toFixed(1)} s${warnings ? ` | ${warnings} frame(s) with template warnings` : ""}`;
+    };
+    const tick = (now) => {
+      if (playing) {
+        let t = now - since;
+        if (t >= ms[pos]) { // keep the remainder, so that screen refresh steps do not add up over a loop
+          const at = (starts[pos] + t) % total;
+          pos = starts.findLastIndex((s) => s <= at);
+          t = at - starts[pos];
+          since = now - t;
+          show();
+        }
+        done = Math.max(0, t);
+      }
+      bar.style.width = `${(100 * (starts[pos] + done)) / total}%`;
+      this._playRaf = requestAnimationFrame(tick);
+    };
+    const jump = (d) => { pos = (pos + d + order.length) % order.length; done = 0; since = performance.now(); show(); };
+    const toggle = () => {
+      playing = !playing;
+      since = performance.now() - done;
+      q("playToggle").textContent = playing ? "Pause" : "Play";
+    };
+    this._player = { toggle, prev: () => jump(-1), next: () => jump(1) };
+    q("playPrev").onclick = this._player.prev;
+    q("playNext").onclick = this._player.next;
+    q("playToggle").onclick = toggle;
+    show();
+    this._playRaf = requestAnimationFrame(tick);
+  }
+  _closePlayer() {
+    this._playToken = (this._playToken || 0) + 1;
+    cancelAnimationFrame(this._playRaf);
+    this._player = null;
   }
 
   /* --------------------------------------------------------- save / publish */

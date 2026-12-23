@@ -16,6 +16,7 @@ It is a custom integration (backend) with a sidebar editor panel and a Lovelace 
     integer scale (nearest neighbour), **per-colour recolouring**, and a **templated path**
 - **Fonts**: download from **Google Fonts** in one click, or copy `.ttf` / `.otf` files into
   `<config>/led_playlist/fonts/` (sub-folders allowed; optional extra directory in the options)
+- **▶ Preview** in the editor plays the open playlist, unsaved edits included, with its display times and repeat groups
 - The preview is rendered **by the server and quantised to RGB565**, so what you see is what the panel gets
 - **Templates are frozen when you publish.** Nothing is re-rendered or re-sent when an entity changes: what you
   published stays on the display until you publish again (button, `led_playlist.publish` service, or an automation)
