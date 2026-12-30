@@ -27,10 +27,27 @@ Average bytes per 128x64 frame:
 - **First step:** a temporary firmware log that times heatshrink, zlib and today's RLE drawing on real frames.
 - **To check:** that the `heatshrink2` package installs on Home Assistant.
 - Keep RLE and raw, and send whichever is smallest. Flash the ESP before Home Assistant sends the new encoding.
-- **Further out:** storing differences between frames would roughly double what fits for video-like GIFs.
 
 **Cheaper alternative:** the 8 MB flash has 960 KB unused after the `playlist` partition, so it can nearly double
 (needs one flash over USB).
+
+## Smaller playlists: store only what changed
+
+XOR each frame with the previous one before compressing: unchanged pixels become long runs of zeros. It works with
+the existing RLE, without a new library, and combines with heatshrink. Average bytes per frame:
+
+| Animation (sample) | RLE | RLE on changes | heatshrink | heatshrink on changes |
+| --- | --- | --- | --- | --- |
+| Text where only a clock changes | 1,902 | 241 | 440 | 160 |
+| Sprite moving over a photo | 5,333 | 495 | 2,806 | 274 |
+| Camera pan over a photo | 4,636 | 4,636 | 2,463 | 2,463 |
+| One video GIF from GIPHY | 14,436 | 11,050 | 12,431 | 8,582 |
+
+- Large gains when most of the picture stays still, small or none when everything moves. Keep it per frame: send
+  the difference only when it is smaller.
+- Frame 1 and the first frame of each repeat group must be complete: playback also reaches them from elsewhere.
+- The ESP has to keep the decoded previous frame (16 KB) and draw from it.
+- One wrong frame spoils the following ones, up to the next complete frame.
 
 ## Delta OTA updates
 
