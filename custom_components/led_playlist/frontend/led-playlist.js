@@ -277,6 +277,9 @@ class LedPlaylistPanel extends HTMLElement {
       dialog { border:1px solid var(--divider-color); border-radius:12px; background:var(--card-background-color); color:var(--primary-text-color); width:min(560px,92vw); }
       dialog::backdrop { background:rgba(0,0,0,.45); }
       #playDlg { width:min(1060px,96vw); padding:12px; }
+      #gifDlg { width:min(680px,96vw); }
+      #gifCv { display:block; width:100%; aspect-ratio:2/1; background:#000; border-radius:6px; }
+      #gifDlg input[type=range] { width:100%; }
       #playCv { display:block; width:100%; max-height:70vh; object-fit:contain; background:#000; border-radius:6px; }
       #playBar { width:100%; height:4px; margin:6px 0; background:var(--divider-color); } #playBar div { height:100%; width:0; background:var(--primary-color); }
       table { width:100%; border-collapse:collapse; font-size:13px; } td, th { text-align:left; padding:3px 6px; border-bottom:1px solid var(--divider-color); }
@@ -374,6 +377,7 @@ class LedPlaylistPanel extends HTMLElement {
             <button id="delFrame" title="Delete frame (undo with Ctrl+Z)">Del</button>
           </div>
           <div class="row"><button id="frameUp" title="Move earlier">&uarr;</button><button id="frameDown" title="Move later">&darr;</button></div>
+          <div class="row"><button id="gifBtn" title="Make frames from an animated GIF">Import GIF…</button></div>
           <div id="loopInfo" class="hint"></div>
         </aside>
         <section id="stage">
@@ -409,6 +413,7 @@ class LedPlaylistPanel extends HTMLElement {
       <dialog id="imgDlg"></dialog>
       <dialog id="plDlg"></dialog>
       <dialog id="playDlg"></dialog>
+      <dialog id="gifDlg"></dialog>
       <datalist id="ents"></datalist>
     </div>`;
     // the side-by-side layout sizes its left column from the height the header ends up with
@@ -444,6 +449,8 @@ class LedPlaylistPanel extends HTMLElement {
     $("addImage").onclick = () => this._addLayer("image");
     $("addIcon").onclick = () => this._addLayer("icon");
     $("imagesBtn").onclick = () => this._openImages();
+    $("gifBtn").onclick = () => this._openGif();
+    $("gifDlg").addEventListener("close", () => { clearTimeout(this._gifTimer); clearTimeout(this._gifAnim); this._gifSeq = (this._gifSeq || 0) + 1; });
     $("fontsBtn").onclick = () => this._openFonts();
     $("tools").addEventListener("click", (e) => { const t = e.target.closest("[data-tool]"); if (t) this._setTool(t.dataset.tool); });
     $("fillAll").onchange = (e) => (this.fillAll = e.target.checked);
@@ -1606,6 +1613,147 @@ class LedPlaylistPanel extends HTMLElement {
     };
     render();
     dlg.showModal();
+  }
+
+  /* ------------------------------------------------------------ GIF import */
+  _openGif() {
+    const dlg = this.$("gifDlg");
+    const animated = () => this.images.filter((i) => /\.(gif|webp|png)$/i.test(i.id));
+    const files = (cur) => `<option value="">Choose a file…</option>` + animated().map((i) => `<option value="${esc(i.id)}" ${i.id === cur ? "selected" : ""}>${esc(i.id)} (${i.w}x${i.h})</option>`).join("");
+    const sel = (k, label, list, cur) => `<label>${label}<select data-gif="${k}">${list.map(([v, n]) => `<option value="${v}" ${v === cur ? "selected" : ""}>${n}</option>`).join("")}</select></label>`;
+    const num = (k, label, value, min, max, step = 1) => `<label>${label}<input type="number" data-gif="${k}" min="${min}" max="${max}" step="${step}" value="${value}"></label>`;
+    const range = (k, label, value, min, max) => `<label>${label}<input type="range" data-gif="${k}" min="${min}" max="${max}" value="${value}"></label>`;
+    dlg.innerHTML = `
+      <h3 style="margin-top:0">Import GIF</h3>
+      <div class="sec">
+        <div class="row"><input type="file" id="gifFile" accept="image/gif,image/webp,image/png"><select id="gifPath" style="flex:1">${files()}</select></div>
+        <canvas id="gifCv" width="768" height="384"></canvas>
+        <div id="gifInfo" class="hint">Upload a GIF, or choose one already in the images folder.</div>
+      </div>
+      <div class="sec"><h4>Framing</h4>
+        <div class="row">${sel("fit", "Fit", [["crop", "Crop to fill"], ["contain", "Whole picture, with borders"], ["stretch", "Stretch"]], "crop")}${sel("resize", "Resize", [["smooth", "Smooth"], ["crisp", "Crisp (pixel art)"]], "smooth")}
+          <label class="inline">Borders <input type="color" data-gif="background" value="#000000"></label></div>
+        <div class="row">${range("focus_x", "Focus left to right", 50, 0, 100)}${range("focus_y", "Focus top to bottom", 50, 0, 100)}</div>
+      </div>
+      <div class="sec"><h4>Timing</h4>
+        <div class="row">${num("first", "From frame", 1, 1, 2000)}${num("last", "To frame (0 = end)", 0, 0, 2000)}${num("every", "Keep every Nth", 1, 1, 50)}${num("speed", "Speed (x)", 1, 0.1, 10, 0.1)}</div>
+      </div>
+      <div class="sec"><h4>Colours</h4>
+        <div class="row">${sel("colors", "Colours (fewer = smaller)", [["0", "All"], ["64", "64"], ["32", "32"], ["16", "16"], ["8", "8"], ["4", "4"]], "0")}
+          ${range("brightness", "Brightness", 100, 20, 200)}${range("contrast", "Contrast", 100, 20, 200)}${range("saturation", "Saturation", 100, 0, 200)}</div>
+      </div>
+      <div class="sec"><h4>Add to</h4>
+        <div class="row">${sel("target", "Where", [["new", "A new playlist"], ["here", `This playlist, after frame ${this.frameIdx + 1}`]], "new")}
+          <label id="gifNameBox" style="flex:2">Playlist name<input type="text" id="gifName" maxlength="60" placeholder="GIF"></label>
+          <label id="gifTimesBox" style="display:none">Play times<input type="number" id="gifTimes" min="1" max="${MAX_REPEAT}" value="1"></label></div>
+      </div>
+      <div id="gifMsg" class="hint" style="color:var(--error-color,#c00)"></div>
+      <div class="row" style="justify-content:flex-end"><button id="gifClose">Close</button><button id="gifAdd" class="primary" disabled>Import</button></div>`;
+    const q = (id) => dlg.querySelector("#" + id);
+    const opt = (k) => dlg.querySelector(`[data-gif="${k}"]`);
+    let result = null;
+    const say = (m) => (q("gifMsg").textContent = m);
+    const animate = () => {
+      clearTimeout(this._gifAnim);
+      let i = 0;
+      const shots = result.frames.map((f) => loadImage(f.layers[0].png));
+      const seq = this._gifSeq;
+      const step = async () => {
+        const at = i++ % shots.length;
+        const im = await shots[at];
+        if (seq !== this._gifSeq || !result) return;
+        const src = document.createElement("canvas"); src.width = this.w; src.height = this.h;
+        src.getContext("2d", { willReadFrequently: true }).drawImage(im, 0, 0);
+        paintDisplay(q("gifCv"), src, this.w, this.h, { led: this.led, scale: 6 });
+        this._gifAnim = setTimeout(step, result.frames[at].duration_ms);
+      };
+      step();
+    };
+    const convert = () => {
+      clearTimeout(this._gifTimer);
+      const path = q("gifPath").value;
+      const seq = (this._gifSeq = (this._gifSeq || 0) + 1);
+      clearTimeout(this._gifAnim);
+      result = null; q("gifAdd").disabled = true;
+      if (!path) return;
+      q("gifInfo").textContent = "Converting…";
+      this._gifTimer = setTimeout(async () => {
+        const options = {};
+        dlg.querySelectorAll("[data-gif]").forEach((el) => { if (el.dataset.gif !== "target" && el.value !== "") options[el.dataset.gif] = el.value; });
+        try {
+          const r = await this._ws("import_animation", { entry_id: this.entryId, path, options });
+          if (seq !== this._gifSeq) return;
+          result = r; say(""); q("gifAdd").disabled = false;
+          const s = r.stats;
+          q("gifInfo").textContent = `Source: ${r.source.width}x${r.source.height}, ${r.source.frames} frame(s), ${(r.source.duration_ms / 1000).toFixed(2)} s. ` +
+            `Result: ${s.frames} frame(s), ${(s.duration_ms / 1000).toFixed(2)} s, ${(s.bytes / 1024).toFixed(0)} KB to send` +
+            (s.fits_flash ? "." : `. Too big for the display's flash (${(s.flash_limit / 1024).toFixed(0)} KB): it would be lost on reboot.`);
+          q("gifInfo").style.color = s.fits_flash ? "" : "var(--error-color,#c00)";
+          animate();
+        } catch (e) { if (seq === this._gifSeq) { q("gifInfo").textContent = ""; say(errText(e)); } }
+      }, 250);
+    };
+    const sync = () => {
+      const stretch = opt("fit").value === "stretch", here = opt("target").value === "here";
+      opt("focus_x").disabled = opt("focus_y").disabled = stretch;
+      q("gifNameBox").style.display = here ? "none" : "";
+      q("gifTimesBox").style.display = here ? "" : "none";
+    };
+    dlg.querySelectorAll("[data-gif]").forEach((el) => el.addEventListener("input", () => { sync(); if (el.dataset.gif !== "target") convert(); }));
+    const nameAfter = (path) => { if (path) q("gifName").value = path.split("/").pop().replace(/\.[^.]+$/, "").slice(0, 60); };
+    q("gifPath").onchange = (e) => { nameAfter(e.target.value); say(""); convert(); };
+    q("gifFile").onchange = async (e) => {
+      const f = e.target.files[0];
+      if (!f) return;
+      if (f.size > 15_000_000) return say(`That file is ${(f.size / 1e6).toFixed(1)} MB, the limit is 15 MB`);
+      const name = "gif/" + f.name.replace(/[^A-Za-z0-9 ()._-]/g, "_").replace(/\.{2,}/g, ".").replace(/^[^A-Za-z0-9(]+/, "");
+      say(""); q("gifInfo").textContent = "Uploading…";
+      try {
+        const r = await this._hass.fetchWithAuth(`/api/led_playlist/image_upload/${encodeURIComponent(this.entryId)}?name=${encodeURIComponent(name)}`, { method: "POST", body: f });
+        const body = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(body.message || `Upload failed (HTTP ${r.status})`);
+        this.images = body.images;
+        this._renderLayerProps();
+        q("gifPath").innerHTML = files(name);
+        nameAfter(name);
+        convert();
+      } catch (err) { q("gifInfo").textContent = ""; say(errText(err)); }
+    };
+    q("gifClose").onclick = () => dlg.close();
+    q("gifAdd").onclick = async () => {
+      if (!result) return;
+      q("gifAdd").disabled = true;
+      try {
+        if (opt("target").value === "here") this._insertFrames(result.frames, Number(q("gifTimes").value) || 1);
+        else await this._newPlaylistFrom(q("gifName").value.trim() || "GIF", result.frames);
+        dlg.close();
+      } catch (e) { say(errText(e)); q("gifAdd").disabled = false; }
+    };
+    sync();
+    dlg.showModal();
+  }
+  /** Add imported frames after the current one, as one undo step; more than once makes them a repeat group. */
+  _insertFrames(frames, times) {
+    const list = this.playlist.frames;
+    if (list.length + frames.length > 256) throw new Error(`A playlist takes 256 frames, this would make ${list.length + frames.length}`);
+    this._syncPixels();
+    if (JSON.stringify(this.playlist).length + JSON.stringify(frames).length > 3_500_000) throw new Error("Too much picture data for one playlist: put the GIF in a new one");
+    if (times > 1 && this._spans().some((s) => this.frameIdx >= s.a && this.frameIdx < s.b)) throw new Error("Those frames would land inside a repeat group: set Play times to 1, or pick another frame");
+    this._pushUndo();
+    list.splice(this.frameIdx + 1, 0, ...frames);
+    if (times > 1) this._groups().push({ first: frames[0].id, last: frames[frames.length - 1].id, times: clamp(times, MIN_REPEAT, MAX_REPEAT) });
+    this._fixGroups();
+    for (const f of frames) this.thumbs[f.id] = f.layers[0].png;
+    this._setDirty(true);
+    this._selectFrame(this.frameIdx + 1);
+    this._status(`Added ${frames.length} frame(s). Undo with Ctrl+Z.`, "ok");
+  }
+  async _newPlaylistFrom(name, frames) {
+    if (this.dirty && !(await this._save())) throw new Error("Could not save the open playlist first");
+    const made = await this._ws("playlist_create", { entry_id: this.entryId, name });
+    await this._ws("save", { entry_id: this.entryId, playlist_id: made.playlist_id, playlist: { version: 1, frames, groups: [] } });
+    await this._loadEntry(this.entryId, made.playlist_id);
+    this._status(`Created "${made.playlist_name}" with ${frames.length} frame(s). Save & publish to show it.`, "ok");
   }
 
   /* ----------------------------------------------------------------- fonts */

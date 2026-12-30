@@ -308,6 +308,18 @@ async def main() -> int:
         check("the photo is listed upright (3024x4032)", {"id": "phone/IMG_1.jpg", "w": 3024, "h": 4032} in body["images"], str(body)[:200])
         r = await w.call(type="led_playlist/images", entry_id=entry_id)
         check("images listed after the upload (16 icons + the photo)", r["success"] and len(r["result"]["images"]) == 17)
+        # an animated GIF, converted to frames by HA
+        from io import BytesIO
+        from PIL import Image as GifImage
+        shots = [GifImage.new("RGB", (32, 32), c) for c in ((255, 0, 0), (0, 0, 255))]
+        buf = BytesIO()
+        shots[0].save(buf, "GIF", save_all=True, append_images=shots[1:], duration=[60, 70])
+        async with http.post(up, params={"name": "gif/two.gif"}, data=buf.getvalue(), headers=hdr) as r:
+            check("GIF upload", r.status == 200, str(r.status))
+        r = await w.call(type="led_playlist/import_animation", entry_id=entry_id, path="gif/two.gif", options={"fit": "stretch"})
+        check("GIF becomes frames with their timings", r["success"] and [f["duration_ms"] for f in r["result"]["frames"]] == [60, 70], str(r)[:300])
+        r = await w.call(type="led_playlist/import_animation", entry_id=entry_id, path="../secrets.gif")
+        check("GIF import outside the images folder is refused", not r["success"] and r["error"]["code"] == "invalid", str(r)[:300])
 
         await set_state("weather.e2e", "sunny")
         playlist = (await w.call(type="led_playlist/get", entry_id=entry_id))["result"]["playlist"]

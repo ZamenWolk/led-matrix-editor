@@ -25,7 +25,7 @@ from homeassistant.exceptions import TemplateError
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.template import Template
 
-from . import encoding, model, renderer
+from . import animation, encoding, model, renderer
 from .const import (
     CONF_EXTRA_FONT_DIR,
     CONF_FRAME_DELAY,
@@ -614,6 +614,17 @@ class LedDisplay:
 
     async def async_image_palette(self, path: str) -> list[str]:
         return await self.hass.async_add_executor_job(self.images.palette, path)
+
+    async def async_import_animation(self, path: str, options: dict) -> dict:
+        """Frames made from an animated image of the images folder (nothing is stored)."""
+
+        def convert() -> dict:
+            file = self.images.resolve(path)
+            if file is None:
+                raise ValueError(f"image {path!r} not found")
+            return animation.convert(file, (self.width, self.height), options)
+
+        return await self.hass.async_add_executor_job(convert)
 
     async def async_upload_image(self, name: str, data: bytes) -> list[dict]:
         await self.hass.async_add_executor_job(self.images.save_upload, name, data)

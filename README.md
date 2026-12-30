@@ -16,6 +16,10 @@ It is a custom integration (backend) with a sidebar editor panel and a Lovelace 
     integer scale (nearest neighbour), **per-colour recolouring**, and a **templated path**
 - **Fonts**: download from **Google Fonts** in one click, or copy `.ttf` / `.otf` files into
   `<config>/led_playlist/fonts/` (sub-folders allowed; optional extra directory in the options)
+- **Import GIF** (also animated WebP / PNG): a new playlist, or frames inserted into the open one. You choose the
+  framing (crop with a movable focus, borders or stretch), the range of frames, every Nth frame, the speed, the number
+  of colours, brightness, contrast and saturation, with an animated preview and the size as sent. The frames are
+  ordinary pixel frames, editable afterwards. Frames shorter than 40 ms are merged so the speed is kept
 - **▶ Preview** in the editor plays the open playlist, unsaved edits included, with its display times and repeat groups
 - The preview is rendered **by the server and quantised to RGB565**, so what you see is what the panel gets
 - **Templates are frozen when you publish.** Nothing is re-rendered or re-sent when an entity changes: what you

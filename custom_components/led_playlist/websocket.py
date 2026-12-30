@@ -56,6 +56,7 @@ def async_register_websocket(hass: HomeAssistant) -> None:
         ws_font_google,
         ws_images,
         ws_image_palette,
+        ws_import_animation,
         ws_install_weather_icons,
         ws_icon_search,
     ):
@@ -338,6 +339,28 @@ async def ws_image_palette(hass: HomeAssistant, connection, msg: dict) -> None:
     if (display := _display(hass, connection, msg)) is None:
         return
     connection.send_result(msg["id"], {"palette": await display.async_image_palette(msg["path"])})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "led_playlist/import_animation",
+        vol.Required("entry_id"): str,
+        vol.Required("path"): str,
+        vol.Optional("options", default=dict): dict,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_import_animation(hass: HomeAssistant, connection, msg: dict) -> None:
+    """Convert a GIF to frames. The editor previews them and adds them to a playlist itself."""
+    if (display := _display(hass, connection, msg)) is None:
+        return
+    try:
+        result = await display.async_import_animation(msg["path"], msg["options"])
+    except ValueError as err:
+        connection.send_error(msg["id"], "invalid", str(err))
+        return
+    connection.send_result(msg["id"], result)
 
 
 @websocket_api.websocket_command(

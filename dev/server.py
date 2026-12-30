@@ -18,7 +18,7 @@ pkg = types.ModuleType("lp")
 pkg.__path__ = [str(PKG_DIR)]
 sys.modules["lp"] = pkg
 
-from lp import encoding, fonts, images as imglib, mdi as mdilib, model, renderer  # noqa: E402
+from lp import animation, encoding, fonts, images as imglib, mdi as mdilib, model, renderer  # noqa: E402
 
 W, H = 128, 64
 DATA = ROOT / "dev" / "data"
@@ -194,6 +194,11 @@ async def handle_ws(request):
             res = {"images": images.list(), "images_dir": str(IMAGES_DIR)}
         elif t == "image_palette":
             res = {"palette": images.palette(msg["path"])}
+        elif t == "import_animation":
+            file = images.resolve(msg["path"])
+            if file is None:
+                raise ValueError(f"image {msg['path']!r} not found")
+            res = animation.convert(file, (W, H), msg.get("options"))
         elif t == "install_weather_icons":
             n, u = images.install_folder(PKG_DIR / "icons" / "weather", "weather")
             res = {"installed": n, "updated": u, "images": images.list()}
