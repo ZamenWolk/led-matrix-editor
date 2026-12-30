@@ -10,9 +10,9 @@ substitutions:
   max_brightness: "40"   # placeholder, put your value here
   brightness_levels: "10"
   encoder_step: "1"
-  # Frequent on Wi-Fi, sparse on the modem, where every message is paid data.
-  report_every: ${ {'wifi':'1min', 'modem':'1h'}[link] }           # sensors
-  update_check_every: ${ {'wifi':'1h', 'modem':'24h'}[link] }      # firmware; MQTT can trigger one anytime
+  # Frequent on Wi-Fi, sparser on the modem (paid data, about half a cent per MB).
+  report_every: ${ {'wifi':'1min', 'modem':'5min'}[link] }         # sensors
+  update_check_every: ${ {'wifi':'1h', 'modem':'6h'}[link] }      # firmware; MQTT can trigger one anytime
   ota_auth: !secret project_noiram__ota_auth
   ota_host: !secret project_noiram__ota_host
 
