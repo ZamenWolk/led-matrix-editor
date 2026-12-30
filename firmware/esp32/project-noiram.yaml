@@ -6,11 +6,11 @@
 
 substitutions:
   friendly_name: project-noiram
-  ota_auth: !secret project_noiram__ota_auth
-  ota_host: !secret project_noiram__ota_host
   max_brightness: "40"   # placeholder, put your value here
   brightness_levels: "10"
   encoder_step: "1"
+  ota_auth: !secret project_noiram__ota_auth
+  ota_host: !secret project_noiram__ota_host
 
 # ---- Board -----------------------------------------------------------------
 
@@ -20,15 +20,15 @@ esphome:
   includes:
     - hub75/hub75_playlist.h
   on_boot:
+    - priority: 800
+      then:
+        - lambda: 'App.set_loop_interval(5);'
     - priority: -100
       then:
         - lambda: 'hub75_playlist::load_saved();'
         - script.execute: apply_brightness
         - component.update: display_hub75_1
         - component.update: playlist_version
-    - priority: 800
-      then:
-        - lambda: 'App.set_loop_interval(5);'
 
 esp32:
   variant: ESP32S3
@@ -106,9 +106,6 @@ mqtt:
       # the AppDaemon app reads.
       - component.update: playlist_version
   on_message:
-    - topic: matrice-led/update
-      then:
-        - script.execute: force_update
     - topic: matrice-led/image
       qos: 1
       then:
@@ -119,6 +116,9 @@ mqtt:
               - component.update: display_hub75_1
               - component.update: playlist_version
               - lambda: hub75_playlist::save_active();
+    - topic: matrice-led/update
+      then:
+        - script.execute: force_update
   clean_session: true
   idf_send_async: true
   verify_ssl: false
@@ -190,26 +190,6 @@ globals:
     initial_value: "${encoder_step}"
 
 script:
-  - id: force_update
-    mode: single
-    then:
-      - update.check: update_http_request_1
-      - wait_until:
-          condition:
-            update.is_available: update_http_request_1
-          timeout: 15s
-      - update.perform:
-          id: update_http_request_1
-          force_update: true
-  - id: shutdown_script
-    mode: single
-    then:
-      - hub75.set_brightness:
-          brightness: 0
-      - delay: 1s
-      # - modem.disable:
-      - delay: 2s
-      - button.press: esp_shutdown
   - id: apply_brightness
     then:
       - hub75.set_brightness:
@@ -238,6 +218,26 @@ script:
             id(brightness_level) = ${encoder_step};
           }
       - script.execute: apply_brightness
+  - id: force_update
+    mode: single
+    then:
+      - update.check: update_http_request_1
+      - wait_until:
+          condition:
+            update.is_available: update_http_request_1
+          timeout: 15s
+      - update.perform:
+          id: update_http_request_1
+          force_update: true
+  - id: shutdown_script
+    mode: single
+    then:
+      - hub75.set_brightness:
+          brightness: 0
+      - delay: 1s
+      # - modem.disable:
+      - delay: 2s
+      - button.press: esp_shutdown
 
 interval:
   - interval: 10ms
@@ -248,6 +248,15 @@ interval:
 # ---- Inputs: buttons, knob and measurements --------------------------------
 
 binary_sensor:
+  - platform: gpio
+    name: "Encoder button"
+    pin: { number: GPIO11, mode: INPUT_PULLUP, inverted: true }
+    filters:
+      - delayed_on: 10ms
+      - delayed_off: 10ms
+    on_press:
+      - lambda: id(screen_on) = !id(screen_on);
+      - script.execute: apply_brightness
   - platform: gpio
     id: binary_sensor_gpio_up
     pin:
@@ -316,35 +325,8 @@ binary_sensor:
           time_on: 200ms
     internal: true
     on_state: *hold_led
-  - platform: gpio
-    name: "Encoder button"
-    pin: { number: GPIO11, mode: INPUT_PULLUP, inverted: true }
-    filters:
-      - delayed_on: 10ms
-      - delayed_off: 10ms
-    on_press:
-      - lambda: id(screen_on) = !id(screen_on);
-      - script.execute: apply_brightness
 
 sensor:
-  - platform: internal_temperature
-    name: Internal Temperature
-    update_interval: 10min
-    expire_after: 2h
-  # - platform: modem
-  #   ber:
-  #     name: Ber
-  #     filters:
-  #     - throttle: 10min
-  #   rssi:
-  #     name: Rssi
-  #     filters:
-  #     - throttle: 10min
-  - platform: uptime
-    name: Uptime
-    id: sensor_uptime_1
-    update_interval: 600s
-    expire_after: 2h
   - platform: rotary_encoder
     id: encoder
     pin_a: { number: GPIO9, mode: INPUT_PULLUP }
@@ -357,6 +339,15 @@ sensor:
       - script.execute:
           id: change_brightness
           delta: -${encoder_step}
+  - platform: uptime
+    name: Uptime
+    id: sensor_uptime_1
+    update_interval: 600s
+    expire_after: 2h
+  - platform: internal_temperature
+    name: Internal Temperature
+    update_interval: 10min
+    expire_after: 2h
   - platform: debug
     free:
       name: Heap Free
@@ -386,6 +377,15 @@ sensor:
       name: "CPU Frequency"
       filters:
         - throttle: 10min
+  # - platform: modem
+  #   ber:
+  #     name: Ber
+  #     filters:
+  #     - throttle: 10min
+  #   rssi:
+  #     name: Rssi
+  #     filters:
+  #     - throttle: 10min
 
 # ---- Other entities shown in Home Assistant --------------------------------
 
