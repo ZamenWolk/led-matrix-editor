@@ -99,6 +99,11 @@ const SHARED_CSS = `
 `;
 
 /* ============================================================== Panel */
+// Home Assistant destroys the panel when you open another page, without the browser leaving: unsaved work is kept
+// here (display id -> editor state) and picked up by the next panel.
+const drafts = new Map();
+window.addEventListener("beforeunload", (e) => { if (drafts.size) { e.preventDefault(); e.returnValue = ""; } });
+
 class LedPlaylistPanel extends HTMLElement {
   constructor() {
     super();
@@ -146,6 +151,23 @@ class LedPlaylistPanel extends HTMLElement {
     this._built = false;
   }
 
+  connectedCallback() {
+    drafts.delete(this.entryId); // the same element put back: it still has its state
+    this._onKey ||= (e) => { if (this._built) this._key(e); };
+    this._onUnload ||= (e) => { if (this.dirty) { e.preventDefault(); e.returnValue = ""; } };
+    window.addEventListener("keydown", this._onKey);
+    window.addEventListener("beforeunload", this._onUnload);
+  }
+  disconnectedCallback() {
+    // a panel that left the page must not keep reacting to Ctrl+S or Ctrl+Z
+    window.removeEventListener("keydown", this._onKey);
+    window.removeEventListener("beforeunload", this._onUnload);
+    if (!this.dirty || !this.playlistId) return;
+    this._syncPixels();
+    const { playlistId, playlist, frameIdx, layerId, undoStack, redoStack } = this;
+    drafts.set(this.entryId, { playlistId, playlist, frameIdx, layerId, undoStack, redoStack });
+  }
+
   set hass(h) {
     const first = !this._hass;
     this._hass = h;
@@ -188,7 +210,8 @@ class LedPlaylistPanel extends HTMLElement {
   async _loadEntry(id, playlistId) {
     this.entryId = id;
     localStorage.setItem("led_playlist_entry", id);
-    const want = playlistId || localStorage.getItem("led_playlist_pl_" + id);
+    const draft = drafts.get(id);
+    const want = playlistId || draft?.playlistId || localStorage.getItem("led_playlist_pl_" + id);
     let res;
     try {
       res = await this._ws("get", { entry_id: id, ...(want ? { playlist_id: want } : {}) });
@@ -220,7 +243,14 @@ class LedPlaylistPanel extends HTMLElement {
     this.thumbs = {};
     this._setDirty(false);
     this._showStatus(res.status);
-    await this._selectFrame(0);
+    drafts.delete(id);
+    if (draft && draft.playlistId === this.playlistId) {
+      const { playlist, frameIdx, layerId, undoStack, redoStack } = draft;
+      Object.assign(this, { playlist, frameIdx, layerId, undoStack, redoStack });
+      this._setDirty(true);
+      this._status("Your unsaved changes are back. Save to keep them, or reload the page to drop them.", "ok");
+    }
+    await this._selectFrame(this.frameIdx, true);
     this._ensureThumbs();
   }
 
@@ -482,8 +512,6 @@ class LedPlaylistPanel extends HTMLElement {
     this._bindDrag();
     this._bindCanvas();
     this._bindProps();
-    window.addEventListener("keydown", (e) => this._key(e));
-    window.addEventListener("beforeunload", (e) => { if (this.dirty) { e.preventDefault(); e.returnValue = ""; } });
     this._syncToolbar();
     this._renderSwatches();
   }
