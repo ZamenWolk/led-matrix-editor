@@ -126,7 +126,9 @@ def _adjust(frames: list[Image.Image], opt: dict) -> list[Image.Image]:
         sheet = Image.new("RGB", (w, h * len(frames)))
         for i, f in enumerate(frames):
             sheet.paste(f, (0, i * h))
-        palette = sheet.quantize(opt["colors"], method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
+        # median cut alone goes by pixel count and drops small areas of their own colour (a red mouth on a blue
+        # picture); the k-means passes move the palette to where the colours really are
+        palette = sheet.quantize(opt["colors"], method=Image.Quantize.MEDIANCUT, kmeans=3, dither=Image.Dither.NONE)
         frames = [f.quantize(palette=palette, dither=Image.Dither.NONE).convert("RGB") for f in frames]
     return frames
 

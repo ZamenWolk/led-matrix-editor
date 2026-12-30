@@ -105,6 +105,19 @@ def test_fewer_colours_makes_a_smaller_playlist():
     assert len(used) <= 4
 
 
+def test_a_small_area_of_its_own_colour_survives_fewer_colours():
+    """A cartoon: a lot of dark blue shades, and a mouth that is small but clearly red."""
+    src = Image.new("RGB", SIZE)
+    for x in range(128):
+        src.paste((x // 4, 20 + x // 3, 60 + x), (x, 0, x + 1, 64))
+    mouth = (110, 40, 45)
+    src.paste(mouth, (60, 50, 72, 56))
+    buf = io.BytesIO()
+    src.save(buf, "PNG")
+    r, g, b = picture(convert(buf, colors=16)["frames"][0]).getpixel((66, 53))
+    assert abs(r - mouth[0]) + abs(g - mouth[1]) + abs(b - mouth[2]) < 30, (r, g, b)
+
+
 def test_stats_say_whether_the_display_can_save_it():
     result = convert(gif([RED, GREEN], [100, 100]))
     stats = result["stats"]
