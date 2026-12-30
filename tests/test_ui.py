@@ -349,3 +349,77 @@ def test_player_renders_several_frames_at_once(editor):
     editor.panel.locator("#play").click()
     expect(editor.panel.locator("#playInfo")).to_contain_text("Frame 1/3")
     assert editor.js("return window.__peak;") > 1
+
+
+# ---- the property panels
+def test_text_helpers(editor):
+    p = editor.panel
+    text = editor.field("layer", "text")
+    text.fill("")
+    p.locator('[data-snip^="{{ now().strftime(\'%H"]').click()
+    expect(text).to_have_value("{{ now().strftime('%H:%M') }}")
+    text.fill("hot")
+    text.select_text()
+    p.locator('[data-act="tagColor"]').click()
+    expect(text).to_have_value("[c=#ff0000]hot[/c]")
+    text.fill("")
+    p.locator("#entPick").fill("sensor.power")
+    p.locator('[data-act="insEnt"]').click()
+    expect(p.locator("#tplout")).to_contain_text("Renders now as: 1234")
+
+
+def test_layer_rows(editor):
+    p = editor.panel
+    editor.layers.nth(1).locator('[data-act="up"]').click()
+    expect(editor.layers.nth(0)).to_contain_text("Text 0")
+    editor.layers.nth(0).locator('[data-act="vis"]').click()
+    expect(editor.layers.nth(0)).to_have_class("layer sel hidden")
+    expect(p.locator("#undo")).to_be_enabled()
+
+
+def test_image_layer_colours(editor):
+    p = editor.panel
+    p.locator("#imagesBtn").click()
+    p.locator("#imgWeather").click()
+    expect(p.locator("#iMsg")).to_contain_text("Installed")
+    p.locator("#iClose").click()
+    p.locator("#addImage").click()
+    expect(p.locator("#tplout")).not_to_contain_text("Warning")
+    expect(p.locator("#recolor .rc").first).to_be_visible()
+    colours = p.locator("#recolor .rc").count()
+    swatch = p.locator("#recolor input[type=color]").first
+    swatch.fill("#123456")
+    expect(swatch).to_have_value("#123456")
+    assert editor.js("return Object.values(el.layer.recolor);") == ["#123456"]
+    p.locator('[data-act="resetSrc"]').first.click()
+    expect(swatch).not_to_have_value("#123456")
+    p.locator('[data-act="addSrc"]').click()
+    expect(p.locator("#recolor .rc")).to_have_count(colours + 1)
+    p.locator('select[data-pick="path"]').select_option("weather/rainy.png")
+    expect(editor.field("layer", "path")).to_have_value("weather/rainy.png")
+    editor.field("layer", "fit").select_option("width")
+    expect(editor.field("layer", "w")).to_be_visible()
+    expect(p.locator("#imgsize")).to_contain_text("Drawn at")
+
+
+def test_fields_follow_the_model(editor):
+    editor.field("frame", "duration_s").fill("2.5")
+    expect(editor.frames.nth(0)).to_contain_text("2.50s")
+    editor.panel.locator('[data-act="allDur"]').click()
+    expect(editor.frames.nth(2)).to_contain_text("2.50s")
+    editor.panel.locator("#undo").click()
+    editor.panel.locator("#undo").click()
+    expect(editor.field("frame", "duration_s")).to_have_value("1")
+    editor.field("layer", "antialias").check()
+    editor.field("layer", "align").select_option("right")
+    editor.frames.nth(1).click()
+    expect(editor.field("layer", "antialias")).not_to_be_checked()
+    expect(editor.field("layer", "align")).to_have_value("left")
+    editor.frames.nth(0).click()
+    expect(editor.field("layer", "antialias")).to_be_checked()
+    expect(editor.field("layer", "align")).to_have_value("right")
+
+
+def test_reorder_frames_by_dragging(editor):
+    editor.frames.nth(0).drag_to(editor.frames.nth(2))
+    expect(editor.frames.nth(2)).to_contain_text("Frame 1")
