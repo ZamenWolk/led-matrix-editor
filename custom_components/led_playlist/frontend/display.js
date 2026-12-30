@@ -3,36 +3,35 @@ import { SCALE } from "./util.js";
 
 /** Paint `src` (a w*h canvas) onto `canvas`, as plain pixels or as round LEDs. */
 export function paintDisplay(canvas, src, w, h, { led = true, grid = false, scale = SCALE } = {}) {
-  const S = scale;
-  if (canvas.width !== w * S) canvas.width = w * S;
-  if (canvas.height !== h * S) canvas.height = h * S;
+  if (canvas.width !== w * scale) canvas.width = w * scale;
+  if (canvas.height !== h * scale) canvas.height = h * scale;
   const ctx = canvas.getContext("2d");
-  if (!led) {
-    ctx.imageSmoothingEnabled = false;
-    ctx.drawImage(src, 0, 0, w * S, h * S);
-    if (grid) {
-      ctx.strokeStyle = "rgba(128,128,128,.35)";
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      for (let x = 1; x < w; x++) { ctx.moveTo(x * S + 0.5, 0); ctx.lineTo(x * S + 0.5, h * S); }
-      for (let y = 1; y < h; y++) { ctx.moveTo(0, y * S + 0.5); ctx.lineTo(w * S, y * S + 0.5); }
-      ctx.stroke();
-    }
-    return;
-  }
+  if (led) paintLeds(ctx, src, w, h, scale);
+  else paintPixels(ctx, src, w, h, scale, grid);
+}
+
+function paintPixels(ctx, src, w, h, S, grid) {
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(src, 0, 0, w * S, h * S);
+  if (!grid) return;
+  ctx.strokeStyle = "rgba(128,128,128,.35)";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let x = 1; x < w; x++) { ctx.moveTo(x * S + 0.5, 0); ctx.lineTo(x * S + 0.5, h * S); }
+  for (let y = 1; y < h; y++) { ctx.moveTo(0, y * S + 0.5); ctx.lineTo(w * S, y * S + 0.5); }
+  ctx.stroke();
+}
+
+function paintLeds(ctx, src, w, h, S) {
   ctx.fillStyle = "#000";
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.fillRect(0, 0, w * S, h * S);
   const d = src.getContext("2d").getImageData(0, 0, w, h).data;
-  const r = S * 0.43;
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      const i = (y * w + x) * 4;
-      const off = d[i] + d[i + 1] + d[i + 2] < 12;
-      ctx.fillStyle = off ? "#141414" : `rgb(${d[i]},${d[i + 1]},${d[i + 2]})`;
-      ctx.beginPath();
-      ctx.arc((x + 0.5) * S, (y + 0.5) * S, r, 0, 6.2832);
-      ctx.fill();
-    }
+  for (let i = 0; i < w * h; i++) {
+    const [r, g, b] = d.subarray(i * 4, i * 4 + 3);
+    ctx.fillStyle = r + g + b < 12 ? "#141414" : `rgb(${r},${g},${b})`; // an unlit LED is still visible
+    ctx.beginPath();
+    ctx.arc(((i % w) + 0.5) * S, (Math.floor(i / w) + 0.5) * S, S * 0.43, 0, 6.2832);
+    ctx.fill();
   }
 }
 

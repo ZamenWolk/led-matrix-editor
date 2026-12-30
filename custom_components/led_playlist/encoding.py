@@ -148,6 +148,13 @@ def group_of(flags: int) -> tuple[bool, bool, int]:
     return bool(flags & FLAG_GROUP_START), bool(flags & FLAG_GROUP_END), flags >> 8
 
 
+def _check_group_end(frame: int, open_at: int | None, repeat: int) -> None:
+    if open_at is None:
+        raise ValueError(f"frame {frame}: group ends without a start")
+    if not MIN_REPEAT <= repeat <= MAX_REPEAT:
+        raise ValueError(f"frame {frame}: repeat {repeat} is outside {MIN_REPEAT}..{MAX_REPEAT}")
+
+
 def check_flags(flags: list[int]) -> None:
     """Raise ValueError unless the per-frame flags form valid groups (same rules as the firmware)."""
     open_at: int | None = None
@@ -158,10 +165,7 @@ def check_flags(flags: list[int]) -> None:
                 raise ValueError(f"frame {i + 1}: group starts inside the group started at frame {open_at + 1}")
             open_at = i
         if end:
-            if open_at is None:
-                raise ValueError(f"frame {i + 1}: group ends without a start")
-            if not MIN_REPEAT <= repeat <= MAX_REPEAT:
-                raise ValueError(f"frame {i + 1}: repeat {repeat} is outside {MIN_REPEAT}..{MAX_REPEAT}")
+            _check_group_end(i + 1, open_at, repeat)
             open_at = None
         elif repeat:
             raise ValueError(f"frame {i + 1}: repeat count on a frame that does not end a group")

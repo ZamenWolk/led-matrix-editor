@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import io
 import re
+from itertools import groupby
 from typing import Any
 
 from PIL import Image, ImageDraw
@@ -67,39 +68,57 @@ def parse_colour_tags(text: str, default: str) -> tuple[str, list[str]]:
     return "".join(plain), colours
 
 
+def _fits(font, text: str, max_width: int, mode: str) -> bool:
+    return font.getlength(text, mode=mode) <= max_width
+
+
+def _break_word(font, text: str, start: int, end: int, max_width: int, mode: str) -> tuple[list[tuple[int, int]], int]:
+    """Cut a word wider than the box by characters: (the full lines, where the rest of the word starts)."""
+    spans = []
+    while end - start > 1 and not _fits(font, text[start:end], max_width, mode):
+        cut = end - start - 1
+        while cut > 1 and not _fits(font, text[start : start + cut], max_width, mode):
+            cut -= 1
+        spans.append((start, start + cut))
+        start += cut
+    return spans, start
+
+
+def _wrap_paragraph(font, text: str, base: int, end: int, max_width: int, mode: str) -> list[tuple[int, int]]:
+    """Word-wrap text[base:end], which holds no newline."""
+    spans: list[tuple[int, int]] = []
+    cur: tuple[int, int] | None = None
+    start = base
+    for word in text[base:end].split(" "):
+        stop = start + len(word)
+        cand = (start, stop) if cur is None or cur[0] == cur[1] else (cur[0], stop)
+        if _fits(font, text[cand[0] : cand[1]], max_width, mode):
+            cur = cand
+        else:
+            if cur is not None and cur[1] > cur[0]:
+                spans.append(cur)
+            full, rest = _break_word(font, text, start, stop, max_width, mode)
+            spans.extend(full)
+            cur = (rest, stop)
+        start = stop + 1
+    spans.append(cur if cur is not None else (base, base))
+    return spans
+
+
 def _wrap(font, text: str, max_width: int | None, mode: str = "") -> list[tuple[int, int]]:
     """Split text into display lines; each line is a (start, end) slice of text.
 
     mode is the draw mode ("1" = crisp): hinted glyphs have other widths than anti-aliased ones.
     """
     spans: list[tuple[int, int]] = []
-    pos = 0
+    base = 0
     for paragraph in text.split("\n"):
-        base = pos
-        pos += len(paragraph) + 1
+        end = base + len(paragraph)
         if max_width is None or not paragraph:
-            spans.append((base, base + len(paragraph)))
-            continue
-        cur: tuple[int, int] | None = None
-        word_at = base
-        for word in paragraph.split(" "):
-            ws, we = word_at, word_at + len(word)
-            word_at = we + 1
-            cand = (ws, we) if cur is None or cur[0] == cur[1] else (cur[0], we)
-            if font.getlength(text[cand[0] : cand[1]], mode=mode) <= max_width:
-                cur = cand
-                continue
-            if cur is not None and cur[1] > cur[0]:
-                spans.append(cur)
-            # a single word wider than the box: break it by characters
-            while we - ws > 1 and font.getlength(text[ws:we], mode=mode) > max_width:
-                cut = we - ws - 1
-                while cut > 1 and font.getlength(text[ws : ws + cut], mode=mode) > max_width:
-                    cut -= 1
-                spans.append((ws, ws + cut))
-                ws += cut
-            cur = (ws, we)
-        spans.append(cur if cur is not None else (base, base))
+            spans.append((base, end))
+        else:
+            spans.extend(_wrap_paragraph(font, text, base, end, max_width, mode))
+        base = end + 1
     return spans
 
 
@@ -108,62 +127,68 @@ def _offset(font, line: str, k: int, mode: str) -> float:
     return font.getlength(line[: k + 1], mode=mode) - font.getlength(line[k], mode=mode) if k else 0.0
 
 
+def _overshoot(font, lines: list[str], mode: str) -> tuple[int, int]:
+    """Some fonts (pixel fonts at sizes off their native grid) draw glyphs a pixel or two outside the
+    ascent/descent line box. (top, bottom) padding that keeps the ink inside the box."""
+    ascent, descent = font.getmetrics()
+    top_pad = bottom_pad = 0
+    for line in filter(None, lines):
+        _, top, _, bottom = font.getbbox(line, anchor="la", mode=mode)
+        top_pad = max(top_pad, -top)
+        bottom_pad = max(bottom_pad, bottom - (ascent + descent))
+    return top_pad, bottom_pad
+
+
+def _line_x(layer: dict, width: float) -> float:
+    if layer["align"] == "center":
+        return layer["x"] + (layer["w"] - width) / 2
+    if layer["align"] == "right":
+        return layer["x"] + layer["w"] - width
+    return layer["x"]
+
+
+def _block_y(layer: dict, box_h: int, total_h: int) -> int:
+    if layer["valign"] == "middle":
+        return layer["y"] + (box_h - total_h) // 2
+    if layer["valign"] == "bottom":
+        return layer["y"] + box_h - total_h
+    return layer["y"]
+
+
+def _draw_line(draw, font, line: str, colours: list[str], origin: tuple[int, int], mode: str) -> None:
+    """One draw call per run of the same colour, placed by the width of the text before it."""
+    x, y = origin
+    k = 0
+    for colour, run in groupby(colours[: len(line)]):
+        j = k + len(list(run))
+        if line[k:j].strip():
+            draw.text((x + _offset(font, line, k, mode), y), line[k:j], font=font, fill=hex_to_rgb(colour) + (255,), anchor="la")
+        k = j
+
+
 def render_text_layer(
     layer: dict, text: str, fonts, size: tuple[int, int]
 ) -> tuple[Image.Image, list[int]]:
     """Draw one text layer on a transparent canvas; return (canvas, [x, y, w, h] of its box)."""
     font = fonts.load(layer["font"], layer["size"])
-    ascent, descent = font.getmetrics()
-    line_h = max(1, ascent + descent + layer["line_spacing"])
-    box_w = layer["w"]
+    line_h = max(1, sum(font.getmetrics()) + layer["line_spacing"])
     text, char_colours = parse_colour_tags(text, layer["color"])
     mode = "L" if layer["antialias"] else "1"
-    spans = _wrap(font, text, box_w if layer["wrap"] else None, mode)
+    spans = _wrap(font, text, layer["w"] if layer["wrap"] else None, mode)
     lines = [text[a:b] for a, b in spans]
-    # Some fonts (pixel fonts at sizes off their native grid) draw glyphs a pixel or two outside the
-    # ascent/descent line box. Pad the layout by that overshoot so the ink stays inside the box.
-    pad_top = pad_bottom = 0
-    for line in (ln for ln in lines if ln):
-        _, top, _, bottom = font.getbbox(line, anchor="la", mode=mode)
-        pad_top = max(pad_top, -top)
-        pad_bottom = max(pad_bottom, bottom - (ascent + descent))
+    pad_top, pad_bottom = _overshoot(font, lines, mode)
     total_h = pad_top + line_h * len(lines) + pad_bottom
     box_h = layer["h"] or total_h
     canvas = Image.new("RGBA", size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(canvas)
-    draw.fontmode = "L" if layer["antialias"] else "1"
-    if layer["valign"] == "middle":
-        y = layer["y"] + (box_h - total_h) // 2
-    elif layer["valign"] == "bottom":
-        y = layer["y"] + box_h - total_h
-    else:
-        y = layer["y"]
-    y += pad_top
+    draw.fontmode = mode
+    y = _block_y(layer, box_h, total_h) + pad_top
     for (a, _), line in zip(spans, lines):
         if line:
-            width = font.getlength(line, mode=mode)
-            if layer["align"] == "center":
-                x = layer["x"] + (box_w - width) / 2
-            elif layer["align"] == "right":
-                x = layer["x"] + box_w - width
-            else:
-                x = layer["x"]
-            # one draw call per run of the same colour, placed by the width of the text before it
-            x0 = round(x)
-            k = 0
-            while k < len(line):
-                colour = char_colours[a + k]
-                j = k
-                while j < len(line) and char_colours[a + j] == colour:
-                    j += 1
-                if line[k:j].strip():
-                    draw.text(
-                        (x0 + _offset(font, line, k, mode), y), line[k:j], font=font,
-                        fill=hex_to_rgb(colour) + (255,), anchor="la",
-                    )
-                k = j
+            x = round(_line_x(layer, font.getlength(line, mode=mode)))
+            _draw_line(draw, font, line, char_colours[a:], (x, y), mode)
         y += line_h
-    return canvas, [layer["x"], layer["y"], box_w, box_h]
+    return canvas, [layer["x"], layer["y"], layer["w"], box_h]
 
 
 def render_image_layer(
@@ -224,6 +249,23 @@ def render_icon_layer(
     return canvas, [layer["x"], layer["y"], layer["size"], layer["size"]]
 
 
+def _layer_image(
+    layer: dict, texts: dict[str, str], fonts, size: tuple[int, int], images, mdi,
+    warnings: dict[str, str], used: dict[str, str],
+) -> tuple[Image.Image, list[int] | None] | None:
+    """One visible layer as (canvas, box); a pixel layer has no box. None if there is nothing to draw."""
+    kind = layer["type"]
+    if kind == "pixels":
+        return decode_png(layer["png"], size), None
+    if kind == "text":
+        return render_text_layer(layer, texts.get(layer["id"], layer["text"]), fonts, size)
+    if kind == "icon":
+        return render_icon_layer(layer, texts.get(layer["id"], layer["icon"]), mdi, size, warnings, used)
+    if kind == "image":
+        return render_image_layer(layer, texts.get(layer["id"], layer["path"]), images, size, warnings, used)
+    return None
+
+
 def render_frame(
     frame: dict,
     texts: dict[str, str],
@@ -243,27 +285,12 @@ def render_frame(
     img = Image.new("RGBA", size, hex_to_rgb(frame["background"]) + (255,))
     boxes: dict[str, list[int]] = {}
     for layer in frame["layers"]:
-        if not layer["visible"]:
-            continue
-        if layer["type"] == "pixels":
-            img.alpha_composite(decode_png(layer["png"], size))
-        elif layer["type"] == "text":
-            text = texts.get(layer["id"], layer["text"])
-            canvas, box = render_text_layer(layer, text, fonts, size)
-            boxes[layer["id"]] = box
+        drawn = _layer_image(layer, texts, fonts, size, images, mdi, warnings, used) if layer["visible"] else None
+        if drawn:
+            canvas, box = drawn
+            if box:
+                boxes[layer["id"]] = box
             img.alpha_composite(canvas)
-        elif layer["type"] == "icon":
-            result = render_icon_layer(layer, texts.get(layer["id"], layer["icon"]), mdi, size, warnings, used)
-            if result:
-                canvas, box = result
-                boxes[layer["id"]] = box
-                img.alpha_composite(canvas)
-        elif layer["type"] == "image":
-            result = render_image_layer(layer, texts.get(layer["id"], layer["path"]), images, size, warnings, used)
-            if result:
-                canvas, box = result
-                boxes[layer["id"]] = box
-                img.alpha_composite(canvas)
     return img.convert("RGB"), boxes
 
 

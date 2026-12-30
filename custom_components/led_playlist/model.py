@@ -179,72 +179,86 @@ def default_playlist(width: int, height: int) -> dict:
     return {"version": 1, "frames": [frame], "groups": []}
 
 
+def _position(raw: dict) -> dict:
+    return {"x": _int(raw.get("x"), 0, -2048, 2048), "y": _int(raw.get("y"), 0, -2048, 2048)}
+
+
+def _pixel_fields(raw: dict, width: int, height: int) -> dict:
+    return {"png": _clean_png(raw.get("png"), width, height) or blank_png(width, height)}
+
+
+def _text_fields(raw: dict, width: int, _height: int) -> dict:
+    return {
+        "text": _str(raw.get("text"), "", MAX_TEXT),
+        "font": _str(raw.get("font"), "", 200),
+        "size": _int(raw.get("size"), 12, 3, 256),
+        "color": _color(raw.get("color"), "#ffffff"),
+        **_position(raw),
+        "w": _int(raw.get("w"), width, 1, 4096),
+        "h": _int(raw.get("h"), 0, 0, 4096),
+        "align": _choice(raw.get("align"), ("left", "center", "right"), "left"),
+        "valign": _choice(raw.get("valign"), ("top", "middle", "bottom"), "top"),
+        "antialias": bool(raw.get("antialias", False)),
+        "wrap": bool(raw.get("wrap", True)),
+        "line_spacing": _int(raw.get("line_spacing"), 0, -20, 100),
+        "fallback": _str(raw.get("fallback"), DEFAULT_FALLBACK, 200),
+    }
+
+
+def _icon_fields(raw: dict, _width: int, _height: int) -> dict:
+    return {
+        "icon": _str(raw.get("icon"), "", 300),
+        "fallback": _str(raw.get("fallback"), "mdi:help-circle-outline", 300),
+        "size": _int(raw.get("size"), 16, 6, 256),
+        "color": _color(raw.get("color"), "#ffffff"),
+        **_position(raw),
+        "antialias": bool(raw.get("antialias", True)),
+    }
+
+
+def _recolor_map(raw: Any) -> dict[str, str]:
+    """The valid "source colour -> other colour" pairs, at most 32."""
+    out: dict[str, str] = {}
+    for k, v in (raw.items() if isinstance(raw, dict) else []):
+        if len(out) >= 32:
+            break
+        if all(isinstance(c, str) and _COLOR_RE.match(c) for c in (k, v)) and k.lower() != v.lower():
+            out[k.lower()] = v.lower()
+    return out
+
+
+def _image_fields(raw: dict, _width: int, _height: int) -> dict:
+    return {
+        "path": _str(raw.get("path"), "", 300),
+        "fallback": _str(raw.get("fallback"), "", 300),
+        **_position(raw),
+        "fit": _choice(raw.get("fit"), ("scale", "width", "height", "exact"), "scale"),
+        "scale": _float(raw.get("scale"), 1.0, 0.05, 16.0),
+        "w": _int(raw.get("w"), 32, 1, 1024),
+        "h": _int(raw.get("h"), 32, 1, 1024),
+        "resize": _choice(raw.get("resize"), ("crisp", "smooth"), "crisp"),
+        "tolerance": _int(raw.get("tolerance"), 40, 0, 255),
+        "recolor": _recolor_map(raw.get("recolor")),
+    }
+
+
+_LAYER_FIELDS = {"pixels": _pixel_fields, "text": _text_fields, "icon": _icon_fields, "image": _image_fields}
+
+
 def normalize_layer(raw: Any, width: int, height: int) -> dict | None:
+    """A layer with every field present and in range, or None if it is not a layer of a known type."""
     if not isinstance(raw, dict):
         return None
     kind = raw.get("type")
-    base = {
+    if not isinstance(kind, str) or kind not in _LAYER_FIELDS:
+        return None
+    return {
         "id": _id(raw.get("id")),
         "type": kind,
         "name": _str(raw.get("name"), "Layer", 60),
         "visible": bool(raw.get("visible", True)),
+        **_LAYER_FIELDS[kind](raw, width, height),
     }
-    if kind == "pixels":
-        base["png"] = _clean_png(raw.get("png"), width, height) or blank_png(width, height)
-        return base
-    if kind == "text":
-        base.update(
-            text=_str(raw.get("text"), "", MAX_TEXT),
-            font=_str(raw.get("font"), "", 200),
-            size=_int(raw.get("size"), 12, 3, 256),
-            color=_color(raw.get("color"), "#ffffff"),
-            x=_int(raw.get("x"), 0, -2048, 2048),
-            y=_int(raw.get("y"), 0, -2048, 2048),
-            w=_int(raw.get("w"), width, 1, 4096),
-            h=_int(raw.get("h"), 0, 0, 4096),
-            align=_choice(raw.get("align"), ("left", "center", "right"), "left"),
-            valign=_choice(raw.get("valign"), ("top", "middle", "bottom"), "top"),
-            antialias=bool(raw.get("antialias", False)),
-            wrap=bool(raw.get("wrap", True)),
-            line_spacing=_int(raw.get("line_spacing"), 0, -20, 100),
-            fallback=_str(raw.get("fallback"), DEFAULT_FALLBACK, 200),
-        )
-        return base
-    if kind == "icon":
-        base.update(
-            icon=_str(raw.get("icon"), "", 300),
-            fallback=_str(raw.get("fallback"), "mdi:help-circle-outline", 300),
-            size=_int(raw.get("size"), 16, 6, 256),
-            color=_color(raw.get("color"), "#ffffff"),
-            x=_int(raw.get("x"), 0, -2048, 2048),
-            y=_int(raw.get("y"), 0, -2048, 2048),
-            antialias=bool(raw.get("antialias", True)),
-        )
-        return base
-    if kind == "image":
-        recolor = {}
-        raw_map = raw.get("recolor")
-        for k, v in (raw_map.items() if isinstance(raw_map, dict) else []):
-            if len(recolor) >= 32:
-                break
-            if isinstance(k, str) and isinstance(v, str) and _COLOR_RE.match(k) and _COLOR_RE.match(v):
-                if k.lower() != v.lower():
-                    recolor[k.lower()] = v.lower()
-        base.update(
-            path=_str(raw.get("path"), "", 300),
-            fallback=_str(raw.get("fallback"), "", 300),
-            x=_int(raw.get("x"), 0, -2048, 2048),
-            y=_int(raw.get("y"), 0, -2048, 2048),
-            fit=_choice(raw.get("fit"), ("scale", "width", "height", "exact"), "scale"),
-            scale=_float(raw.get("scale"), 1.0, 0.05, 16.0),
-            w=_int(raw.get("w"), 32, 1, 1024),
-            h=_int(raw.get("h"), 32, 1, 1024),
-            resize=_choice(raw.get("resize"), ("crisp", "smooth"), "crisp"),
-            tolerance=_int(raw.get("tolerance"), 40, 0, 255),
-            recolor=recolor,
-        )
-        return base
-    return None
 
 
 def normalize_frame(raw: Any, width: int, height: int) -> dict:

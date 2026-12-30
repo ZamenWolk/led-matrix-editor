@@ -268,6 +268,7 @@ npm ci                                              # once, for the JavaScript l
 
 .venv-test/bin/python -m pytest                     # encoder, renderer, model, the firmware header on the host (needs a C++ compiler), the editor in a browser
 .venv-test/bin/ruff check . && npm run lint
+.venv-test/bin/complexipy custom_components dev/server.py tools --max-complexity-allowed 15
 npm run test:js                                     # the playlist logic of the editor
 .venv-test/bin/python dev/server.py 8765            # UI against the real renderer, no HA needed
 dev/e2e/up.sh && .venv-test/bin/python dev/e2e/e2e.py   # real HA + Mosquitto in Docker, ESP simulated
@@ -276,6 +277,9 @@ dev/e2e/down.sh
 
 CI runs the linters and the tests on every push; the Docker end-to-end run stays local.
 
+Two limits are enforced: a cognitive complexity of 15 per function, and 500 lines of code per source file (blank and
+comment lines not counted; tests are exempt).
+
 The editor is plain ES modules in `custom_components/led_playlist/frontend`, with no build step. Its panels are
 [Lit](https://lit.dev) templates; Lit is committed as `vendor/lit.js`, rebuilt with `npm run vendor` after an upgrade.
 State lives on the panel element, and `render()` brings the views up to date after a change.
@@ -283,7 +287,8 @@ State lives on the panel element, and `render()` brings the views up to date aft
 
 | Module | Contents |
 | --- | --- |
-| `panel.js` | the editor's state, and the operations on it |
+| `panel.js` | the editor's state, loading, saving and publishing |
+| `panel/` | the panel's operations: frames, layers, undo, preview, toolbar |
 | `playlist.js` | frames, layers and repeat groups as data, without any DOM |
 | `views/` | the frame list and the property panels |
 | `canvas.js`, `keys.js`, `steppers.js` | pointer, keyboard and touch input |

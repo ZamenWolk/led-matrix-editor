@@ -1,7 +1,9 @@
 aiohttp==3.14.5
+complexipy==9.0.0
 jinja2==3.1.6
 paho-mqtt==2.2.0
 pillow==13.0.0
 playwright==1.66.1
 pytest==9.2.0
 ruff==0.17.8
+svg.path==7.1

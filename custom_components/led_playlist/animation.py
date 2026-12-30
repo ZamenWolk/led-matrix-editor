@@ -49,60 +49,67 @@ def normalize_options(raw: Any) -> dict:
     }
 
 
+def _at_panel_size(im: Image.Image, size: tuple[int, int], opt: dict) -> Image.Image:
+    """The current picture of ``im`` on the chosen background, framed for the panel."""
+    method = Image.Resampling.HAMMING if opt["resize"] == "smooth" else Image.Resampling.NEAREST
+    background = hex_to_rgb(opt["background"])
+    frame = Image.new("RGBA", im.size, background + (255,))
+    frame.alpha_composite(im.convert("RGBA"))
+    frame = frame.convert("RGB")
+    if opt["fit"] == "stretch":
+        return frame.resize(size, method)
+    if opt["fit"] == "crop":
+        return ImageOps.fit(frame, size, method, centering=(opt["focus_x"] / 100, opt["focus_y"] / 100))
+    shrunk = ImageOps.contain(frame, size, method)
+    bordered = Image.new("RGB", size, background)
+    bordered.paste(shrunk, ((size[0] - shrunk.width) // 2, (size[1] - shrunk.height) // 2))
+    return bordered
+
+
+def _read(im: Image.Image, size: tuple[int, int], opt: dict) -> tuple[list[tuple[Image.Image, int]], dict]:
+    width, height = im.size
+    count = getattr(im, "n_frames", 1)
+    if count > MAX_SOURCE_FRAMES or width * height > MAX_IMAGE_PIXELS or width * height * count > MAX_DECODED_PIXELS:
+        raise ValueError(f"animation too big ({count} frames of {width}x{height})")
+    first = min(opt["first"], count) - 1
+    last = min(opt["last"] or count, count) - 1
+    kept: list[tuple[Image.Image, int]] = []
+    total_ms = 0
+    times: set[int] = set()  # the display times found in the animation
+    for index in range(count):
+        im.seek(index)
+        im.load()
+        ms = im.info.get("duration") or 0
+        ms = 100 if ms <= 10 else ms  # what browsers do with "as fast as possible"
+        total_ms += ms
+        times.add(ms)
+        if not first <= index <= last:
+            continue
+        if (index - first) % opt["every"]:
+            frame, so_far = kept[-1]
+            kept[-1] = frame, so_far + ms  # a skipped frame's time goes to the one kept
+            continue
+        kept.append((_at_panel_size(im, size, opt), ms))
+        if len(kept) > MAX_UI_FRAMES * 4:  # merging may still shorten the list, but not by this much
+            break
+    return kept, {
+        "width": width, "height": height, "frames": count, "duration_ms": total_ms,
+        "frame_ms": [min(times), max(times)],
+    }
+
+
 def _decode(source, size: tuple[int, int], opt: dict) -> tuple[list[tuple[Image.Image, int]], dict]:
     """The selected source frames, already at panel size, with their display times in ms."""
-    method = Image.Resampling.HAMMING if opt["resize"] == "smooth" else Image.Resampling.NEAREST
-    background = hex_to_rgb(opt["background"]) + (255,)
-    kept: list[tuple[Image.Image, int]] = []
-    total_ms = count = 0
-    times: set[int] = set()  # the display times found in the animation
     try:
         with Image.open(source) as im:
-            width, height = im.size
-            count = getattr(im, "n_frames", 1)
-            if count > MAX_SOURCE_FRAMES or width * height > MAX_IMAGE_PIXELS or width * height * count > MAX_DECODED_PIXELS:
-                raise ValueError(f"animation too big ({count} frames of {width}x{height})")
-            first = min(opt["first"], count) - 1
-            last = min(opt["last"] or count, count) - 1
-            for index in range(count):
-                im.seek(index)
-                im.load()
-                ms = im.info.get("duration") or 0
-                ms = 100 if ms <= 10 else ms  # what browsers do with "as fast as possible"
-                total_ms += ms
-                times.add(ms)
-                if not first <= index <= last:
-                    continue
-                if (index - first) % opt["every"]:
-                    frame, so_far = kept[-1]
-                    kept[-1] = frame, so_far + ms  # a skipped frame's time goes to the one kept
-                    continue
-                frame = Image.new("RGBA", im.size, background)
-                frame.alpha_composite(im.convert("RGBA"))
-                frame = frame.convert("RGB")
-                if opt["fit"] == "stretch":
-                    frame = frame.resize(size, method)
-                else:
-                    centre = (opt["focus_x"] / 100, opt["focus_y"] / 100)
-                    if opt["fit"] == "crop":
-                        frame = ImageOps.fit(frame, size, method, centering=centre)
-                    else:
-                        shrunk = ImageOps.contain(frame, size, method)
-                        frame = Image.new("RGB", size, background[:3])
-                        frame.paste(shrunk, ((size[0] - shrunk.width) // 2, (size[1] - shrunk.height) // 2))
-                kept.append((frame, ms))
-                if len(kept) > MAX_UI_FRAMES * 4:  # merging may still shorten the list, but not by this much
-                    break
+            kept, info = _read(im, size, opt)
     except ValueError:
         raise
     except Exception as err:  # noqa: BLE001 - unreadable / corrupt file
         raise ValueError("not a readable image") from err
     if not kept:
         raise ValueError("no frames in that range")
-    return kept, {
-        "width": width, "height": height, "frames": count, "duration_ms": total_ms,
-        "frame_ms": [min(times), max(times)],
-    }
+    return kept, info
 
 
 def _adjust(frames: list[Image.Image], opt: dict) -> list[Image.Image]:

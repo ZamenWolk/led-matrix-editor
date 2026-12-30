@@ -450,3 +450,33 @@ def test_touch_steppers_on_a_phone(editor):
     editor.field("frame", "duration_s").locator("xpath=..").locator('.st[data-dir="1"]').click()
     expect(editor.frames.nth(0)).to_contain_text("1.05s")
     assert editor.panel.locator(".stepper .stepper").count() == 0
+
+
+def test_keyboard_shortcuts(editor):
+    page, p = editor.page, editor.panel
+    active = p.locator("#tools button.active[data-tool]")
+    for key, tool in (("e", "eraser"), ("F", "fill"), ("i", "picker"), ("v", "move"), ("p", "pencil")):
+        page.keyboard.press(key)
+        expect(active).to_have_attribute("data-tool", tool)
+    page.keyboard.press("ArrowRight")
+    page.keyboard.press("Shift+ArrowDown")
+    expect(editor.field("layer", "x")).to_have_value("1")
+    expect(editor.field("layer", "y")).to_have_value("8")
+    page.keyboard.press("Control+z")
+    expect(editor.field("layer", "x")).to_have_value("0")
+    page.keyboard.press("Control+y")
+    expect(editor.field("layer", "y")).to_have_value("8")
+    page.keyboard.press("Control+z")
+    expect(editor.field("layer", "y")).to_have_value("0")  # undone, before asking to redo
+    page.keyboard.press("Control+Shift+Z")
+    expect(editor.field("layer", "y")).to_have_value("8")
+    page.keyboard.press("Control+s")
+    expect(p.locator("#save")).to_have_text("Save")
+    editor.field("frame", "name").press("e")  # typing in a field is not a shortcut
+    expect(active).to_have_attribute("data-tool", "pencil")
+    p.locator("#play").click()
+    expect(p.locator("#playInfo")).to_contain_text("Frame 1/3")
+    page.keyboard.press("e")  # the player owns the keyboard
+    page.keyboard.press("ArrowRight")
+    expect(p.locator("#playInfo")).to_contain_text("Frame 2/3")
+    expect(active).to_have_attribute("data-tool", "pencil")

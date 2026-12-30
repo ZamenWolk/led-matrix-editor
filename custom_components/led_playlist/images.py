@@ -73,6 +73,28 @@ def rgb_to_hex(r: int, g: int, b: int) -> str:
     return f"#{r:02x}{g:02x}{b:02x}"
 
 
+def _without_half_alpha(im: Image.Image, crisp: bool) -> Image.Image:
+    """The alpha rule alone (nothing to recolour: photos), done in bulk instead of per colour."""
+    alpha = im.getchannel("A")
+    if crisp:
+        alpha = alpha.point(lambda a: 255 if a >= 128 else 0)
+    out = Image.new("RGBA", im.size, (0, 0, 0, 0))
+    out.paste(im, (0, 0), alpha.point(lambda a: 255 if a else 0))  # invisible pixels end up (0, 0, 0, 0)
+    out.putalpha(alpha)
+    return out
+
+
+def _nearest(colour: tuple[int, int, int], rules: list, limit: int) -> tuple[int, int, int]:
+    """The target of the closest source colour within ``limit`` (squared distance), else the colour itself."""
+    best, out = limit + 1, colour
+    r, g, b = colour
+    for (sr, sg, sb), target in rules:
+        d = (r - sr) ** 2 + (g - sg) ** 2 + (b - sb) ** 2
+        if d <= limit and d < best:
+            best, out = d, target
+    return out
+
+
 def recolor(
     im: Image.Image, mapping: dict[str, str], tolerance: int = 40, crisp: bool = True
 ) -> Image.Image:
@@ -81,31 +103,15 @@ def recolor(
     they belong to. With ``crisp`` the alpha is also thresholded (LED panels have no half-lit pixels).
     """
     rules = [(hex_to_rgb(k), hex_to_rgb(v)) for k, v in mapping.items()]
-    limit = tolerance * tolerance
     im = im.convert("RGBA")
-    if not rules:  # nothing to recolour (photos): only the alpha rule, done in bulk instead of per colour
-        alpha = im.getchannel("A")
-        if crisp:
-            alpha = alpha.point(lambda a: 255 if a >= 128 else 0)
-        out = Image.new("RGBA", im.size, (0, 0, 0, 0))
-        out.paste(im, (0, 0), alpha.point(lambda a: 255 if a else 0))  # invisible pixels end up (0, 0, 0, 0)
-        out.putalpha(alpha)
-        return out
-    data = im.tobytes()
+    if not rules:
+        return _without_half_alpha(im, crisp)
     lut: dict[bytes, bytes] = {}
     for _count, (r, g, b, a) in im.getcolors(im.width * im.height) or []:
         alpha = (255 if a >= 128 else 0) if crisp else a
-        if alpha == 0:
-            out = (0, 0, 0, 0)
-        else:
-            out = (r, g, b, alpha)
-            best = limit + 1
-            for (sr, sg, sb), (tr, tg, tb) in rules:
-                d = (r - sr) ** 2 + (g - sg) ** 2 + (b - sb) ** 2
-                if d <= limit and d < best:
-                    best = d
-                    out = (tr, tg, tb, alpha)
+        out = (*_nearest((r, g, b), rules, tolerance * tolerance), alpha) if alpha else (0, 0, 0, 0)
         lut[bytes((r, g, b, a))] = bytes(out)
+    data = im.tobytes()
     flat = b"".join(lut[data[i : i + 4]] for i in range(0, len(data), 4))
     return Image.frombytes("RGBA", im.size, flat)
 

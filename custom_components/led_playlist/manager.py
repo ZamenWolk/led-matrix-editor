@@ -8,13 +8,9 @@ last published when the display reports it runs a different version (e.g. after 
 from __future__ import annotations
 
 import asyncio
-import base64
-import json
 import logging
 import random
-import re
 import time
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +21,8 @@ from homeassistant.exceptions import TemplateError
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.template import Template
 
-from . import animation, encoding, model, renderer
+from . import encoding, model, renderer
+from .assets import DisplayAssets
 from .const import (
     CONF_EXTRA_FONT_DIR,
     CONF_FRAME_DELAY,
@@ -41,116 +38,20 @@ from .const import (
     FONTS_SUBDIR,
     IMAGES_SUBDIR,
 )
-from .fonts import FontRegistry, download_google_font
-from .images import WEATHER_ROLES, ImageStore
+from .fonts import FontRegistry
+from .images import ImageStore
 from .mdi import MdiIcons, frontend_mdi_dir
+from .playlists import PlaylistLibrary
+from .published import Published, PublishInfo, parse_device_version
 
 _LOGGER = logging.getLogger(__name__)
 
 STORE_VERSION = 1
-_HEX_VERSION = re.compile(r"^(0x)?[0-9A-Fa-f]{1,8}$")
 STATUS_IGNORE_AFTER_PUBLISH = 30  # s: the ESP may still report its old version while we stream
 RESEND_COOLDOWN = 120  # s between resends of the same playlist
 
 
-@dataclass
-class Published:
-    """The frames exactly as last sent to the display (templates already frozen into the pixels)."""
-
-    version: int
-    when: float
-    width: int
-    height: int
-    frames: list[tuple[int, bytes, int]] = field(default_factory=list)  # (encoding, payload, duration_ms)
-    playlist_id: str | None = None  # which saved playlist this came from (None: stored before playlists existed)
-    playlist_name: str | None = None
-    flags: list[int] = field(default_factory=list)  # repeat groups, one word per frame (empty: none)
-
-    def flags_of(self, index: int) -> int:
-        return self.flags[index] if index < len(self.flags) else 0
-
-    @property
-    def size_bytes(self) -> int:
-        return sum(encoding.HEADER_BYTES + len(p) for _, p, _ in self.frames)
-
-    def to_store(self) -> dict[str, Any]:
-        return {
-            "version": self.version,
-            "when": self.when,
-            "width": self.width,
-            "height": self.height,
-            "playlist_id": self.playlist_id,
-            "playlist_name": self.playlist_name,
-            "frames": [
-                {"enc": e, "ms": ms, "payload": base64.b64encode(p).decode(), **({"flags": self.flags_of(i)} if self.flags_of(i) else {})}
-                for i, (e, p, ms) in enumerate(self.frames)
-            ],
-        }
-
-    @classmethod
-    def from_store(cls, data: Any) -> Published | None:
-        try:
-            return cls(
-                version=int(data["version"]),
-                when=float(data["when"]),
-                width=int(data["width"]),
-                height=int(data["height"]),
-                frames=[
-                    (int(f["enc"]), base64.b64decode(f["payload"]), int(f["ms"])) for f in data["frames"]
-                ],
-                playlist_id=data.get("playlist_id") if isinstance(data.get("playlist_id"), str) else None,
-                playlist_name=data.get("playlist_name") if isinstance(data.get("playlist_name"), str) else None,
-                flags=[int(f.get("flags", 0)) for f in data["frames"]],
-            )
-        except (KeyError, TypeError, ValueError):
-            return None
-
-
-@dataclass
-class PublishInfo:
-    version: int | None = None
-    when: float | None = None
-    frames: int = 0
-    bytes: int = 0
-    encodings: list[int] = field(default_factory=list)
-    skipped: bool = False
-    reason: str = ""
-    warnings: list[str] = field(default_factory=list)
-    playlist_id: str | None = None
-    playlist_name: str | None = None
-
-    def as_dict(self) -> dict[str, Any]:
-        return {
-            "version": f"{self.version:08X}" if self.version else None,
-            "published_at": self.when,
-            "frames": self.frames,
-            "bytes": self.bytes,
-            "encodings": self.encodings,
-            "skipped": self.skipped,
-            "reason": self.reason,
-            "warnings": self.warnings,
-            "playlist_id": self.playlist_id,
-            "playlist_name": self.playlist_name,
-        }
-
-
-def parse_device_version(payload: str) -> int | None:
-    """The ESP reports the playlist version it runs: 8 hex digits (00000000 = nothing loaded)."""
-    text = payload.strip()
-    if text.startswith("{"):
-        try:
-            value = json.loads(text).get("version")
-        except (ValueError, AttributeError):
-            return None
-        if isinstance(value, int):
-            return value
-        text = str(value or "").strip()
-    if _HEX_VERSION.match(text):
-        return int(text, 16)
-    return None
-
-
-class LedDisplay:
+class LedDisplay(PlaylistLibrary, DisplayAssets):
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         self.hass = hass
         self.entry = entry
@@ -251,84 +152,6 @@ class LedDisplay:
     def _changed(self) -> None:
         for listener in list(self._listeners):
             listener()
-
-    # ------------------------------------------------------------- storage
-    @property
-    def active(self) -> dict | None:
-        """The saved playlist that is on the display (last published), if it still exists."""
-        if self.published and self.published.playlist_id:
-            return model.find_playlist(self.library, self.published.playlist_id)
-        return None
-
-    def find(self, ref: Any = None) -> dict:
-        """A playlist by id or name; no ref means the active one, else the first. Raises LookupError."""
-        if ref in (None, ""):
-            return self.active or self.library["playlists"][0]
-        found = model.find_playlist(self.library, ref)
-        if found is None:
-            raise LookupError(f"No playlist {ref!r} on display {self.entry.title}")
-        return found
-
-    @property
-    def playlist(self) -> dict:
-        """The frames of the default (active, else first) playlist."""
-        return self.find()["playlist"]
-
-    def summaries(self) -> list[dict[str, Any]]:
-        active = self.active
-        return [
-            {
-                "id": p["id"],
-                "name": p["name"],
-                "frames": len(p["playlist"]["frames"]),
-                "active": active is not None and p["id"] == active["id"],
-            }
-            for p in self.library["playlists"]
-        ]
-
-    async def _save_library(self) -> None:
-        await self.store.async_save(self.library)
-        self._changed()
-
-    async def async_set_playlist(self, raw: dict, ref: Any = None) -> dict:
-        entry = self.find(ref)
-        entry["playlist"] = model.normalize_playlist(raw, self.width, self.height)
-        await self._save_library()
-        return entry["playlist"]
-
-    async def async_create_playlist(self, name: str, copy_from: Any = None) -> dict:
-        if len(self.library["playlists"]) >= model.MAX_PLAYLISTS:
-            raise ValueError(f"at most {model.MAX_PLAYLISTS} playlists per display")
-        source = self.find(copy_from)["playlist"] if copy_from else None
-        base = model.clean_playlist_name(name, "Playlist")
-        names = [p["name"] for p in self.library["playlists"]]
-        if source is None:
-            playlist = model.default_playlist(self.width, self.height)
-        else:  # ids only have to be unique within one playlist, so a plain copy is fine
-            playlist = model.normalize_playlist(source, self.width, self.height)
-        entry = {"id": model.new_id(), "name": model.unique_name(base, names), "playlist": playlist}
-        self.library["playlists"].append(entry)
-        await self._save_library()
-        return entry
-
-    async def async_rename_playlist(self, ref: Any, name: str) -> dict:
-        entry = self.find(ref)
-        others = [p["name"] for p in self.library["playlists"] if p is not entry]
-        entry["name"] = model.unique_name(model.clean_playlist_name(name, entry["name"]), others)
-        if self.published and self.published.playlist_id == entry["id"]:
-            self.published.playlist_name = entry["name"]
-            await self.published_store.async_save(self.published.to_store())
-        await self._save_library()
-        return entry
-
-    async def async_delete_playlist(self, ref: Any) -> None:
-        """Delete a saved playlist. If it is the one on the display, the display keeps showing it
-        (the published frames are independent) until another playlist is published."""
-        if len(self.library["playlists"]) <= 1:
-            raise ValueError("a display needs at least one playlist")
-        entry = self.find(ref)
-        self.library["playlists"].remove(entry)
-        await self._save_library()
 
     # ------------------------------------------------------------- templates
     def render_text(
@@ -600,58 +423,6 @@ class LedDisplay:
             "frame_topic": self.conf.get(CONF_FRAME_TOPIC) or DEFAULT_FRAME_TOPIC,
             "status_topic": self.conf.get(CONF_STATUS_TOPIC) or None,
         }
-
-    # ----------------------------------------------------------------- icons
-    async def async_icons_available(self) -> bool:
-        return await self.hass.async_add_executor_job(lambda: self.mdi.available)
-
-    async def async_icon_search(self, query: str) -> list[dict[str, str]]:
-        return await self.hass.async_add_executor_job(self.mdi.search, query)
-
-    # ---------------------------------------------------------------- images
-    async def async_list_images(self, rescan: bool = False) -> list[dict]:
-        return await self.hass.async_add_executor_job(self.images.list)
-
-    async def async_image_palette(self, path: str) -> list[str]:
-        return await self.hass.async_add_executor_job(self.images.palette, path)
-
-    async def async_import_animation(self, path: str, options: dict) -> dict:
-        """Frames made from an animated image of the images folder (nothing is stored)."""
-
-        def convert() -> dict:
-            file = self.images.resolve(path)
-            if file is None:
-                raise ValueError(f"image {path!r} not found")
-            return animation.convert(file, (self.width, self.height), options)
-
-        return await self.hass.async_add_executor_job(convert)
-
-    async def async_upload_image(self, name: str, data: bytes) -> list[dict]:
-        await self.hass.async_add_executor_job(self.images.save_upload, name, data)
-        return await self.async_list_images()
-
-    async def async_install_weather_icons(self) -> tuple[int, int, list[dict]]:
-        source = Path(__file__).parent / "icons" / "weather"
-        added, updated = await self.hass.async_add_executor_job(self.images.install_folder, source, "weather")
-        return added, updated, await self.async_list_images()
-
-    @staticmethod
-    def weather_roles() -> dict[str, str]:
-        return dict(WEATHER_ROLES)
-
-    # ----------------------------------------------------------------- fonts
-    async def async_list_fonts(self, rescan: bool = False) -> list[dict]:
-        if rescan:
-            return await self.hass.async_add_executor_job(self.fonts.scan)
-        return self.fonts.list()
-
-    async def async_add_google_font(self, family: str, weight: int, italic: bool) -> list[dict]:
-        from homeassistant.helpers.aiohttp_client import async_get_clientsession
-
-        await download_google_font(
-            async_get_clientsession(self.hass), self.fonts_dir, family, weight, italic
-        )
-        return await self.hass.async_add_executor_job(self.fonts.scan)
 
 
 def _layer_text(frame: dict, layer_id: str) -> str:

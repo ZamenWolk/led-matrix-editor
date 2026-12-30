@@ -3,13 +3,17 @@
     .venv-test/bin/python dev/server.py [port]
 """
 
+import inspect
 import json
 import os
+import random
 import sys
+import time
 import types
 from datetime import datetime
 from pathlib import Path
 
+import aiohttp
 from aiohttp import web
 from jinja2.sandbox import SandboxedEnvironment
 
@@ -121,7 +125,6 @@ def publish(entry, force=False):
         raw, e, payload = renderer.encode_frame_for_device(img)
         raws.append((raw, f["duration_ms"]))
         enc.append((e, payload, f["duration_ms"]))
-    import random
     flags = model.frame_flags(playlist)
     version = encoding.compute_version(raws, W, H, random.getrandbits(32) if force else 0, flags)
     last_messages = [
@@ -131,87 +134,131 @@ def publish(entry, force=False):
     for m in last_messages:
         encoding.parse_message(m)  # firmware-equivalent validation
     encoding.check_flags(flags)
-    import time
     status.update(version=f"{version:08X}", published_at=time.time(), frames=len(enc), bytes=sum(map(len, last_messages)),
                   encodings=[e for e, _, _ in enc], playlist_id=entry["id"], playlist_name=entry["name"])
     active.update(id=entry["id"], name=entry["name"])
     return {**result(entry), "info": {**status, "playlist_name": entry["name"]}}
 
 
+def names_except(entry=None):
+    return [p["name"] for p in library["playlists"] if p is not entry]
+
+
+def store_playlist(entry, playlist):
+    entry["playlist"] = model.normalize_playlist(playlist, W, H)
+    persist()
+
+
+def ws_list(_msg):
+    return [{"entry_id": "dev", "title": "Dev display", "width": W, "height": H}]
+
+
+def ws_get(msg):
+    return {"title": "Dev display", "width": W, "height": H, **result(find(msg.get("playlist_id"))),
+            "fonts": registry.list(), "fonts_dir": str(FONTS_DIR),
+            "images": images.list(), "images_dir": str(IMAGES_DIR), "weather_roles": imglib.WEATHER_ROLES,
+            "icons_available": mdi.available}
+
+
+def ws_save(msg):
+    entry = find(msg.get("playlist_id"))
+    store_playlist(entry, msg["playlist"])
+    return {"playlist": entry["playlist"], "playlist_id": entry["id"]}
+
+
+def ws_playlist_create(msg):
+    src = find(msg["copy_from"])["playlist"] if msg.get("copy_from") else model.default_playlist(W, H)
+    entry = {"id": model.new_id(), "name": model.unique_name(model.clean_playlist_name(msg["name"]), names_except()),
+             "playlist": model.normalize_playlist(src, W, H)}
+    library["playlists"].append(entry)
+    persist()
+    return result(entry)
+
+
+def ws_playlist_rename(msg):
+    entry = find(msg["playlist_id"])
+    entry["name"] = model.unique_name(model.clean_playlist_name(msg["name"], entry["name"]), names_except(entry))
+    persist()
+    return result(entry)
+
+
+def ws_playlist_delete(msg):
+    if len(library["playlists"]) < 2:
+        raise ValueError("a display needs at least one playlist")
+    library["playlists"].remove(find(msg["playlist_id"]))
+    persist()
+    return result(find())
+
+
+def ws_render_frame(msg):
+    return render_frame(msg["frame"])
+
+
+def ws_preview(msg):
+    entry = find(msg.get("playlist_id"))
+    frames = entry["playlist"]["frames"]
+    shown = []
+    for f, word in zip(frames, model.frame_flags(entry["playlist"])):
+        rendered = {k: v for k, v in render_frame(f).items() if k in ("png", "errors")}
+        shown.append({"id": f["id"], "duration_ms": f["duration_ms"], "flags": word, **rendered})
+    return {"width": W, "height": H, "source": msg.get("source", "published"), "playlist_id": entry["id"],
+            "playlist_name": entry["name"], "on_display": entry["id"] == active["id"], "frames": shown}
+
+
+def ws_publish(msg):
+    entry = find(msg.get("playlist_id"))
+    if "playlist" in msg:
+        store_playlist(entry, msg["playlist"])
+    return publish(entry, msg.get("force", False))
+
+
+def ws_fonts(msg):
+    return {"fonts": registry.scan() if msg.get("rescan") else registry.list(), "fonts_dir": str(FONTS_DIR)}
+
+
+def ws_icon_search(msg):
+    return {"available": mdi.available, "icons": mdi.search(msg.get("query", ""))}
+
+
+def ws_images(_msg):
+    return {"images": images.list(), "images_dir": str(IMAGES_DIR)}
+
+
+def ws_image_palette(msg):
+    return {"palette": images.palette(msg["path"])}
+
+
+def ws_import_animation(msg):
+    file = images.resolve(msg["path"])
+    if file is None:
+        raise ValueError(f"image {msg['path']!r} not found")
+    return animation.convert(file, (W, H), msg.get("options"))
+
+
+def ws_install_weather_icons(_msg):
+    installed, updated = images.install_folder(PKG_DIR / "icons" / "weather", "weather")
+    return {"installed": installed, "updated": updated, "images": images.list()}
+
+
+async def ws_font_google(msg):
+    async with aiohttp.ClientSession() as session:
+        await fonts.download_google_font(session, FONTS_DIR, msg["family"], msg.get("weight", 400), msg.get("italic", False))
+    return {"fonts": registry.scan()}
+
+
+# the websocket commands of the integration, by name
+COMMANDS = {name[3:]: fn for name, fn in list(globals().items()) if name.startswith("ws_")}
+
+
 async def handle_ws(request):
     msg = await request.json()
-    t = msg["type"].split("/", 1)[1]
+    name = msg["type"].split("/", 1)[1]
     try:
-        if t == "list":
-            res = [{"entry_id": "dev", "title": "Dev display", "width": W, "height": H}]
-        elif t == "get":
-            res = {"title": "Dev display", "width": W, "height": H, **result(find(msg.get("playlist_id"))),
-                   "fonts": registry.list(), "fonts_dir": str(FONTS_DIR),
-                   "images": images.list(), "images_dir": str(IMAGES_DIR), "weather_roles": imglib.WEATHER_ROLES,
-                   "icons_available": mdi.available}
-        elif t == "save":
-            entry = find(msg.get("playlist_id"))
-            entry["playlist"] = model.normalize_playlist(msg["playlist"], W, H)
-            persist()
-            res = {"playlist": entry["playlist"], "playlist_id": entry["id"]}
-        elif t == "playlist_create":
-            if msg.get("copy_from"):
-                src = find(msg["copy_from"])["playlist"]
-            else:
-                src = model.default_playlist(W, H)
-            entry = {"id": model.new_id(), "name": model.unique_name(model.clean_playlist_name(msg["name"]), [p["name"] for p in library["playlists"]]),
-                     "playlist": model.normalize_playlist(src, W, H)}
-            library["playlists"].append(entry)
-            persist()
-            res = result(entry)
-        elif t == "playlist_rename":
-            entry = find(msg["playlist_id"])
-            entry["name"] = model.unique_name(model.clean_playlist_name(msg["name"], entry["name"]), [p["name"] for p in library["playlists"] if p is not entry])
-            persist()
-            res = result(entry)
-        elif t == "playlist_delete":
-            if len(library["playlists"]) < 2:
-                raise ValueError("a display needs at least one playlist")
-            library["playlists"].remove(find(msg["playlist_id"]))
-            persist()
-            res = result(find())
-        elif t == "render_frame":
-            res = render_frame(msg["frame"])
-        elif t == "preview":
-            entry = find(msg.get("playlist_id"))
-            res = {"width": W, "height": H, "source": msg.get("source", "published"), "playlist_id": entry["id"],
-                   "playlist_name": entry["name"], "on_display": entry["id"] == active["id"], "frames": [
-                {"id": f["id"], "duration_ms": f["duration_ms"], "flags": word, **{k: v for k, v in render_frame(f).items() if k in ("png", "errors")}}
-                for f, word in zip(entry["playlist"]["frames"], model.frame_flags(entry["playlist"]))]}
-        elif t == "publish":
-            entry = find(msg.get("playlist_id"))
-            if "playlist" in msg:
-                entry["playlist"] = model.normalize_playlist(msg["playlist"], W, H)
-                persist()
-            res = publish(entry, msg.get("force", False))
-        elif t == "fonts":
-            res = {"fonts": registry.scan() if msg.get("rescan") else registry.list(), "fonts_dir": str(FONTS_DIR)}
-        elif t == "icon_search":
-            res = {"available": mdi.available, "icons": mdi.search(msg.get("query", ""))}
-        elif t == "images":
-            res = {"images": images.list(), "images_dir": str(IMAGES_DIR)}
-        elif t == "image_palette":
-            res = {"palette": images.palette(msg["path"])}
-        elif t == "import_animation":
-            file = images.resolve(msg["path"])
-            if file is None:
-                raise ValueError(f"image {msg['path']!r} not found")
-            res = animation.convert(file, (W, H), msg.get("options"))
-        elif t == "install_weather_icons":
-            n, u = images.install_folder(PKG_DIR / "icons" / "weather", "weather")
-            res = {"installed": n, "updated": u, "images": images.list()}
-        elif t == "font_google":
-            import aiohttp
-            async with aiohttp.ClientSession() as s:
-                await fonts.download_google_font(s, FONTS_DIR, msg["family"], msg.get("weight", 400), msg.get("italic", False))
-            res = {"fonts": registry.scan()}
-        else:
-            raise ValueError("unknown command " + t)
+        if name not in COMMANDS:
+            raise ValueError("unknown command " + name)
+        res = COMMANDS[name](msg)
+        if inspect.isawaitable(res):
+            res = await res
         return web.json_response({"result": res})
     except Exception as err:  # noqa: BLE001
         return web.json_response({"error": {"code": "dev_error", "message": str(err)}})

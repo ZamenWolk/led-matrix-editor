@@ -87,21 +87,27 @@ def blank() -> list[list[str]]:
     return [["."] * N for _ in range(N)]
 
 
+def inked(part, x, y):
+    """(x, y, letter) of every opaque pixel of ``part`` placed at (x, y)."""
+    for j, row in enumerate(part):
+        for i, ch in enumerate(row):
+            if ch != ".":
+                yield x + i, y + j, ch
+
+
+def plot(canvas, x, y, ch):
+    if 0 <= x < N and 0 <= y < N:
+        canvas[y][x] = ch
+
+
 def put(canvas, part, x, y, halo=False):
     """Draw ``part`` at (x, y). With halo, first clear a 1 px ring around it so it reads as in front."""
     if halo:
-        for j, row in enumerate(part):
-            for i, ch in enumerate(row):
-                if ch == ".":
-                    continue
-                for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1), (-1, 1), (1, -1)):
-                    px, py = x + i + dx, y + j + dy
-                    if 0 <= px < N and 0 <= py < N:
-                        canvas[py][px] = "."
-    for j, row in enumerate(part):
-        for i, ch in enumerate(row):
-            if ch != "." and 0 <= x + i < N and 0 <= y + j < N:
-                canvas[y + j][x + i] = ch
+        for px, py, _ in inked(part, x, y):
+            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1), (-1, 1), (1, -1)):
+                plot(canvas, px + dx, py + dy, ".")
+    for px, py, ch in inked(part, x, y):
+        plot(canvas, px, py, ch)
     return canvas
 
 
