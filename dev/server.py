@@ -4,6 +4,7 @@
 """
 
 import json
+import os
 import sys
 import types
 from datetime import datetime
@@ -21,7 +22,7 @@ sys.modules["lp"] = pkg
 from lp import animation, encoding, fonts, images as imglib, mdi as mdilib, model, renderer  # noqa: E402
 
 W, H = 128, 64
-DATA = ROOT / "dev" / "data"
+DATA = Path(os.environ.get("LED_PLAYLIST_DEV_DATA") or ROOT / "dev" / "data")  # the UI tests use a throwaway one
 DATA.mkdir(exist_ok=True)
 FONTS_DIR = DATA / "fonts"
 FONTS_DIR.mkdir(exist_ok=True)

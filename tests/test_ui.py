@@ -1,0 +1,276 @@
+"""Browser tests of the editor, run against dev/server.py with a throwaway data folder.
+
+    .venv-test/bin/pip install playwright && .venv-test/bin/playwright install chromium
+    .venv-test/bin/pytest tests/test_ui.py
+
+Skipped when Playwright is not installed.
+"""
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+sync_api = pytest.importorskip("playwright.sync_api")
+expect = sync_api.expect
+
+ROOT = Path(__file__).parent.parent
+
+
+def _free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+@pytest.fixture(scope="module")
+def browser():
+    with sync_api.sync_playwright() as p:
+        b = p.chromium.launch()
+        yield b
+        b.close()
+
+
+@pytest.fixture
+def server(tmp_path):
+    port = _free_port()
+    proc = subprocess.Popen([sys.executable, "-B", str(ROOT / "dev" / "server.py"), str(port)],
+                            env={**os.environ, "LED_PLAYLIST_DEV_DATA": str(tmp_path)})
+    url = f"http://127.0.0.1:{port}"
+    for _ in range(100):
+        try:
+            urllib.request.urlopen(url, timeout=1)
+            break
+        except OSError:
+            time.sleep(0.1)
+    yield url
+    proc.terminate()
+    proc.wait(10)
+
+
+def ws(url, type_, **payload):
+    req = urllib.request.Request(url + "/ws", json.dumps({"type": "led_playlist/" + type_, **payload}).encode())
+    body = json.load(urllib.request.urlopen(req))
+    assert "error" not in body, body
+    return body["result"]
+
+
+def text_layer(i, text, y):
+    return {"id": f"t{i}{y}", "type": "text", "name": f"Text {y}", "visible": True, "text": text, "x": 0, "y": y, "w": 60}
+
+
+def seed(url, frames=3):
+    playlist = {"version": 1, "groups": [], "frames": [
+        {"id": f"frame{i}", "name": f"Frame {i + 1}", "duration_ms": 1000, "background": "#000000",
+         "layers": [text_layer(i, f"A{i}", 0), text_layer(i, f"B{i}", 32)]} for i in range(frames)]}
+    pid = ws(url, "get", entry_id="dev")["playlist_id"]
+    ws(url, "save", entry_id="dev", playlist_id=pid, playlist=playlist)
+
+
+class Editor:
+    def __init__(self, page):
+        self.page = page
+        self.panel = page.locator("led-playlist-panel")
+        self.frames = self.panel.locator("#frames .frame")
+        self.layers = self.panel.locator("#layerList .layer")
+
+    def js(self, body):
+        """Run `body` with `el` = the panel element."""
+        return self.page.evaluate(f"async () => {{ const el = document.querySelector('led-playlist-panel'); {body} }}")
+
+    def ready(self):
+        self.page.wait_for_function(
+            "() => { const el = document.querySelector('led-playlist-panel'); const n = el?.playlist?.frames.length;"
+            " return n && [...el.shadowRoot.querySelectorAll('#frames img')].filter(i => i.complete && i.naturalWidth).length === n"
+            " && Object.keys(el.boxes).length > 0; }")
+
+    def field(self, scope, key):
+        return self.panel.locator(f'[data-scope="{scope}"][data-k="{key}"]')
+
+    def pixel(self, x, y):
+        """Screen position of the middle of LED (x, y)."""
+        box = self.panel.locator("#cv").bounding_box()
+        return box["x"] + (x + 0.5) * box["width"] / 128, box["y"] + (y + 0.5) * box["height"] / 64
+
+    def saved(self, url):
+        return ws(url, "get", entry_id="dev")["playlist"]
+
+
+@pytest.fixture
+def editor(browser, server):
+    seed(server)
+    context = browser.new_context(viewport={"width": 1280, "height": 900})
+    page = context.new_page()
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.on("console", lambda m: m.type == "error" and "favicon" not in m.text and "404" not in m.text and errors.append(m.text))
+    page.on("dialog", lambda d: d.accept())
+    page.goto(server)
+    ed = Editor(page)
+    ed.url = server
+    ed.ready()
+    yield ed
+    context.close()
+    assert not errors
+
+
+def test_loads_and_switches_frames(editor):
+    expect(editor.frames).to_have_count(3)
+    expect(editor.field("frame", "name")).to_have_value("Frame 1")
+    editor.frames.nth(2).click()
+    expect(editor.field("frame", "name")).to_have_value("Frame 3")
+    expect(editor.field("layer", "text")).to_have_value("A2")  # the first text layer in the array
+    editor.layers.nth(0).locator(".nm").click()  # the list is top first
+    expect(editor.field("layer", "text")).to_have_value("B2")
+
+
+def test_rename_undo_redo(editor):
+    name = editor.field("frame", "name")
+    name.fill("Intro")
+    expect(editor.frames.nth(0)).to_contain_text("Intro")
+    expect(editor.panel.locator("#save")).to_have_text("Save *")
+    editor.panel.locator("#undo").click()
+    expect(editor.frames.nth(0)).to_contain_text("Frame 1")
+    expect(name).to_have_value("Frame 1")
+    editor.panel.locator("#redo").click()
+    expect(name).to_have_value("Intro")
+
+
+def test_frame_buttons_and_save(editor):
+    p = editor.panel
+    p.locator("#dupFrame").click()
+    expect(editor.frames).to_have_count(4)
+    expect(editor.field("frame", "name")).to_have_value("Frame 1 copy")
+    p.locator("#frameDown").click()
+    expect(editor.frames.nth(2)).to_contain_text("Frame 1 copy")
+    p.locator("#delFrame").click()
+    expect(editor.frames).to_have_count(3)
+    p.locator("#addFrame").click()
+    expect(editor.frames).to_have_count(4)
+    p.locator("#save").click()
+    expect(p.locator("#save")).to_have_text("Save")
+    assert len(editor.saved(editor.url)["frames"]) == 4
+
+
+def test_repeat_group(editor):
+    p = editor.panel
+    p.locator('[data-act="group"]').click()  # default range: this frame and the next
+    expect(editor.frames.nth(1).locator(".rep")).to_contain_text("2")
+    expect(p.locator("#loopInfo")).to_contain_text("loop 5.0 s")
+    editor.field("group", "times").fill("3")
+    expect(p.locator("#loopInfo")).to_contain_text("loop 7.0 s")
+    p.locator('[data-act="ungroup"]').click()
+    expect(editor.frames.locator(".rep")).to_have_count(0)
+
+
+def test_layers(editor):
+    p = editor.panel
+    expect(editor.layers).to_have_count(2)
+    p.locator("#addText").click()
+    expect(editor.layers).to_have_count(3)
+    expect(editor.field("layer", "text")).to_have_value("Hello")
+    expect(p.locator("#tplout")).to_contain_text("")
+    editor.layers.nth(0).locator('[data-act="dup"]').click()
+    expect(editor.layers).to_have_count(4)
+    editor.layers.nth(0).locator('[data-act="del"]').click()
+    expect(editor.layers).to_have_count(3)
+    for button, kind in (("#addPixels", "Pixel layer"), ("#addImage", "Image layer"), ("#addIcon", "Icon layer")):
+        p.locator(button).click()
+        expect(p.locator("#layerProps h4").first).to_have_text(kind)
+
+
+def test_template_feedback(editor):
+    editor.field("layer", "text").fill("{{ states('sensor.outdoor_temp') }}")
+    expect(editor.panel.locator("#tplout")).to_contain_text("Renders now as: 21.37")
+
+
+def test_paint_is_saved(editor):
+    p = editor.panel
+    p.locator("#addPixels").click()
+    x, y = editor.pixel(100, 50)
+    editor.page.mouse.click(x, y)
+    p.locator("#save").click()
+    expect(p.locator("#save")).to_have_text("Save")
+    layer = editor.saved(editor.url)["frames"][0]["layers"][-1]
+    assert layer["type"] == "pixels"
+    colour = editor.page.evaluate("""async (src) => { const i = new Image(); i.src = src; await i.decode();
+        const c = document.createElement('canvas'); c.width = 128; c.height = 64; const x = c.getContext('2d');
+        x.drawImage(i, 0, 0); return [...x.getImageData(100, 50, 1, 1).data]; }""", layer["png"])
+    assert colour == [255, 255, 255, 255]
+
+
+def test_drag_moves_a_layer(editor):
+    editor.panel.locator('[data-tool="move"]').click()
+    editor.page.mouse.move(*editor.pixel(3, 4))
+    editor.page.mouse.down()
+    editor.page.mouse.move(*editor.pixel(23, 4), steps=10)
+    editor.page.mouse.up()
+    expect(editor.field("layer", "x")).to_have_value("20")
+
+
+def test_player(editor):
+    p = editor.panel
+    p.locator("#play").click()
+    expect(p.locator("#playInfo")).to_contain_text("Frame 1/3")
+    p.locator("#playToggle").click()
+    p.locator("#playNext").click()
+    expect(p.locator("#playInfo")).to_contain_text("Frame 2/3")
+    p.locator("#playClose").click()
+    expect(p.locator("#playDlg")).to_be_hidden()
+
+
+def test_playlists_dialog(editor):
+    p = editor.panel
+    p.locator("#plBtn").click()
+    p.locator("#plNew").fill("Night")
+    p.locator("#plAdd").click()
+    expect(p.locator("#plsel option:checked")).to_contain_text("Night")
+    expect(editor.frames).to_have_count(1)
+    p.locator("#plBtn").click()
+    p.locator('#plDlg [data-pl="del"]').nth(1).click()
+    p.locator('#plDlg [data-pl="del"]').nth(1).click()
+    expect(p.locator("#plsel option")).to_have_count(1)
+
+
+def test_images_fonts_and_gif_import(editor, tmp_path):
+    from PIL import Image
+
+    p = editor.panel
+    p.locator("#imagesBtn").click()
+    p.locator("#imgWeather").click()
+    expect(p.locator("#iMsg")).to_contain_text("Installed")
+    p.locator("#iClose").click()
+    p.locator("#fontsBtn").click()
+    expect(p.locator("#fontDlg h3")).to_have_text("Fonts")
+    p.locator("#fClose").click()
+
+    gif = tmp_path / "blink.gif"
+    a, b = (Image.new("RGB", (64, 32), c) for c in ("red", "blue"))
+    a.save(gif, save_all=True, append_images=[b], duration=100)
+    p.locator("#gifBtn").click()
+    p.locator("#gifFile").set_input_files(str(gif))
+    expect(p.locator("#gifInfo")).to_contain_text("Result: 2 frame(s)")
+    p.locator("#gifAdd").click()
+    expect(p.locator("#plsel option:checked")).to_contain_text("blink")
+    expect(editor.frames).to_have_count(2)
+
+
+def test_unsaved_edits_survive_leaving_the_panel(editor):
+    editor.field("frame", "name").fill("Kept")
+    editor.js("""const hass = el.hass_ ?? el._hass, next = document.createElement('led-playlist-panel');
+        next.style.height = '100vh'; el.remove(); next.hass = hass; document.body.append(next);""")
+    expect(editor.field("frame", "name")).to_have_value("Kept")
+    expect(editor.panel.locator("#save")).to_have_text("Save *")
+
+
+def test_card(editor):
+    editor.panel.locator("#publish").click()
+    expect(editor.panel.locator("#status")).to_contain_text("Published")
+    editor.page.goto(editor.url + "/card")
+    expect(editor.page.locator("led-playlist-card #info")).to_contain_text("/3")
