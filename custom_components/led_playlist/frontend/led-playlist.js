@@ -48,6 +48,12 @@ const loadImage = (src) =>
     im.onerror = () => rej(new Error("image decode failed"));
     im.src = src;
   });
+// Run `fn` over `items`, `n` at a time: a few renders in flight hide the round trip of a remote Home Assistant.
+const eachLimit = async (items, n, fn) => {
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => { while (next < items.length) { const i = next++; await fn(items[i], i); } }));
+};
+const PARALLEL_RENDERS = 4;
 const errText = (e) => (e && (e.message || e.error?.message || e.code)) || String(e);
 
 /** Paint `src` (a w*h canvas) onto `canvas`, as plain pixels or as round LEDs. */
@@ -135,7 +141,8 @@ class LedPlaylistPanel extends HTMLElement {
     this._palette = [];
     this._palPath = null;
     this._showRoles = false;
-    this.thumbs = {};
+    this.renders = new Map(); // frame id -> last server render {stamp, png, boxes, errors, resolved}, shown until a newer one is in
+    this.palettes = new Map(); // image path -> its colours
     this.boxes = {};
     this.errors = {};
     this.resolved = {};
@@ -240,7 +247,8 @@ class LedPlaylistPanel extends HTMLElement {
     this.dirtyPix.clear();
     this.undoStack = [];
     this.redoStack = [];
-    this.thumbs = {};
+    this.renders.clear();
+    this.palettes.clear();
     this._setDirty(false);
     this._showStatus(res.status);
     drafts.delete(id);
@@ -644,7 +652,6 @@ class LedPlaylistPanel extends HTMLElement {
     this.pix.clear();
     this.dirtyPix.clear();
     this._lastKey = null;
-    this.thumbs = {};
     this._setDirty(true);
     await this._selectFrame(this.frameIdx, true);
     this._ensureThumbs();
@@ -727,9 +734,9 @@ class LedPlaylistPanel extends HTMLElement {
     if (!keepLayer || !f.layers.some((l) => l.id === this.layerId)) {
       this.layerId = (f.layers.find((l) => l.type === "text") || f.layers[f.layers.length - 1] || {}).id || null;
     }
-    this.boxes = {}; this.errors = {}; this.resolved = {};
-    const t = this.thumbs[f.id];
-    if (t) { try { this.comp.getContext("2d").drawImage(await loadImage(t), 0, 0); } catch (_) {} }
+    const last = this.renders.get(f.id);
+    this.boxes = structuredClone(last?.boxes || {}); this.errors = last?.errors || {}; this.resolved = last?.resolved || {};
+    if (last) { try { this.comp.getContext("2d").drawImage(await loadImage(last.png), 0, 0); } catch (_) {} }
     this._renderFrames(); this._renderFrameProps(); this._renderLayers(); this._renderLayerProps();
     this._applyZoom(); this._paint(); this._requestRender(true);
   }
@@ -748,8 +755,13 @@ class LedPlaylistPanel extends HTMLElement {
   _dupFrame() {
     this._pushUndo();
     const copy = JSON.parse(JSON.stringify(this.frame));
-    copy.id = uid(); copy.name = copyName(copy.name, this.playlist.frames.map((f) => f.name)); copy.layers.forEach((l) => (l.id = uid()));
-    if (this.thumbs[this.frame.id]) this.thumbs[copy.id] = this.thumbs[this.frame.id];
+    copy.id = uid(); copy.name = copyName(copy.name, this.playlist.frames.map((f) => f.name));
+    const ids = new Map(copy.layers.map((l) => [l.id, (l.id = uid())]));
+    const last = this.renders.get(this.frame.id);
+    if (last) {
+      const moved = (o) => Object.fromEntries(Object.entries(o || {}).map(([k, v]) => [ids.get(k) || k, v]));
+      this.renders.set(copy.id, { png: last.png, boxes: moved(last.boxes), errors: moved(last.errors), resolved: moved(last.resolved) });
+    }
     this.playlist.frames.splice(this.frameIdx + 1, 0, copy);
     this._setDirty(true);
     this._selectFrame(this.frameIdx + 1);
@@ -789,7 +801,7 @@ class LedPlaylistPanel extends HTMLElement {
       const tag = g && i === g.b ? `<span class="rep" title="This group of frames plays ${g.times} times in a row">:| &times;${g.times}</span>` : g && i === g.a ? `<span class="rep" title="Start of a repeat group">|:</span>` : "";
       return `
       <div class="frame ${cls}" data-i="${i}" draggable="true">
-        <img ${this.thumbs[f.id] ? `src="${this.thumbs[f.id]}"` : ""} alt="">${tag}
+        <img ${this.renders.has(f.id) ? `src="${this.renders.get(f.id).png}"` : ""} alt="">${tag}
         <div class="cap"><span>${i + 1}. ${esc(f.name)}</span><span>${(f.duration_ms / 1000).toFixed(f.duration_ms % 1000 ? 2 : 0)}s</span></div>
       </div>`;
     }).join("");
@@ -804,19 +816,25 @@ class LedPlaylistPanel extends HTMLElement {
     list.addEventListener("drop", (e) => { const f = e.target.closest("[data-i]"); e.preventDefault(); if (f && from !== null) this._moveFrame(from, Number(f.dataset.i)); from = null; });
     list.addEventListener("dragend", () => { from = null; list.querySelectorAll(".dragover").forEach((x) => x.classList.remove("dragover")); });
   }
+  /** Render the frames that have no picture yet, or changed since theirs (after an undo). Old pictures stay up meanwhile. */
   async _ensureThumbs() {
     const token = (this._thumbToken = (this._thumbToken || 0) + 1);
-    for (const f of [...this.playlist.frames]) {
-      if (token !== this._thumbToken) return;
-      if (this.thumbs[f.id]) continue;
-      try {
+    const stale = this.playlist.frames.filter((f) => this.renders.get(f.id)?.stamp !== JSON.stringify(f));
+    try {
+      await eachLimit(stale, PARALLEL_RENDERS, async (f) => {
+        if (token !== this._thumbToken) return;
         await this._ensurePixelCanvases(f);
+        const stamp = JSON.stringify(f);
         const r = await this._ws("render_frame", { entry_id: this.entryId, frame: f });
-        this.thumbs[f.id] = r.png;
-        const img = this.shadowRoot.querySelector(`.frame[data-i="${this.playlist.frames.indexOf(f)}"] img`);
-        if (img) img.src = r.png;
-      } catch (_) { return; }
-    }
+        if (token !== this._thumbToken) return;
+        this.renders.set(f.id, { ...r, stamp });
+        this._showThumb(f);
+      });
+    } catch (_) { /* the preview reports errors, a missing thumbnail is enough here */ }
+  }
+  _showThumb(frame) {
+    const img = this.shadowRoot.querySelector(`.frame[data-i="${this.playlist.frames.indexOf(frame)}"] img`);
+    if (img) img.src = this.renders.get(frame.id).png;
   }
 
   /* ----------------------------------------------------------- properties */
@@ -964,7 +982,12 @@ class LedPlaylistPanel extends HTMLElement {
     const path = this.resolved[l.id] ?? l.path;
     if (!path || path === this._palPath) return;
     this._palPath = path;
-    try { this._palette = (await this._ws("image_palette", { entry_id: this.entryId, path })).palette; } catch (_) { this._palette = []; }
+    let palette = this.palettes.get(path);
+    if (!palette) {
+      try { palette = (await this._ws("image_palette", { entry_id: this.entryId, path })).palette; this.palettes.set(path, palette); } catch (_) { palette = []; }
+    }
+    if (path !== this._palPath) return; // another layer or file meanwhile
+    this._palette = palette;
     this._renderRecolor();
   }
   _renderIconProps(l) {
@@ -1034,6 +1057,7 @@ class LedPlaylistPanel extends HTMLElement {
       <div id="recolor" style="display:flex;flex-direction:column;gap:5px"></div>
       <div class="row"><button data-act="toggleRoles">${this._showRoles ? "Hide" : "Show"} weather roles</button>
         <input type="color" id="addSrcColor" value="#ff0000" title="Source colour"><button data-act="addSrc">Add source colour</button></div>`;
+    this._palette = this.palettes.get(this.resolved[l.id] ?? l.path) || [];
     this._renderRecolor();
     this._updateLayerFeedback();
   }
@@ -1213,19 +1237,30 @@ class LedPlaylistPanel extends HTMLElement {
     const seq = ++this._seq;
     this._syncPixels();
     const frame = this.frame;
+    const stamp = JSON.stringify(frame), sent = new Map(frame.layers.map((l) => [l.id, [l.x, l.y]]));
     try {
       const res = await this._ws("render_frame", { entry_id: this.entryId, frame });
       if (seq !== this._seq || frame !== this.frame) return;
+      // a layer dragged on since the request keeps its box under the pointer
+      for (const l of frame.layers) { const b = res.boxes[l.id], at = sent.get(l.id); if (b && at && l.type !== "pixels") { b[0] += l.x - at[0]; b[1] += l.y - at[1]; } }
       this.boxes = res.boxes; this.errors = res.errors; this.resolved = res.resolved;
       this.comp.getContext("2d").drawImage(await loadImage(res.png), 0, 0);
-      this.thumbs[frame.id] = res.png;
-      const img = this.shadowRoot.querySelector(`.frame[data-i="${this.frameIdx}"] img`);
-      if (img) img.src = res.png;
+      this.renders.set(frame.id, { ...res, boxes: structuredClone(res.boxes), stamp });
+      this._showThumb(frame);
       this._paint();
       this._updateLayerFeedback();
     } catch (e) {
       this._status("Preview failed: " + errText(e), "err");
     }
+  }
+  /** While something is dragged: render again as soon as the last render is back, one request at a time. */
+  async _renderWhileDragging() {
+    this._dragAgain = true;
+    if (this._dragBusy) return;
+    this._dragBusy = true;
+    clearTimeout(this._rt);
+    while (this._dragAgain) { this._dragAgain = false; await this._doRender(); }
+    this._dragBusy = false;
   }
   _paint() {
     const cv = this.$("cv");
@@ -1352,7 +1387,7 @@ class LedPlaylistPanel extends HTMLElement {
           const b = this.boxes[drag.l.id]; if (b) { b[0] = nx; b[1] = ny; }
           this._setDirty(true); this._paint();
           this._syncXY(drag.l);
-          clearTimeout(this._rt); this._rt = setTimeout(() => this._doRender(), 40);
+          this._renderWhileDragging();
         }
       }
     });
@@ -1361,7 +1396,7 @@ class LedPlaylistPanel extends HTMLElement {
       const kind = drag.kind;
       drag = null;
       this._setDirty(true);
-      if (kind === "paint") this._requestRender(true);
+      if (kind === "paint" || !this._dragBusy) this._requestRender(true);
     };
     cv.addEventListener("pointerup", end);
     cv.addEventListener("pointercancel", end);
@@ -1414,21 +1449,24 @@ class LedPlaylistPanel extends HTMLElement {
     this._syncPixels();
     const { w, h } = this, frames = this.playlist.frames, shots = [];
     let warnings = 0;
+    let rendered = 0;
     try {
-      for (const [i, f] of frames.entries()) {
-        q("playInfo").textContent = `Rendering frame ${i + 1}/${frames.length}…`;
+      await eachLimit(frames, PARALLEL_RENDERS, async (f, i) => {
+        if (token !== this._playToken) return; // closed or reopened meanwhile
         await this._ensurePixelCanvases(f);
         this._syncPixels();
         const r = await this._ws("render_frame", { entry_id: this.entryId, frame: f });
         const src = document.createElement("canvas"); src.width = w; src.height = h;
         src.getContext("2d").drawImage(await loadImage(r.png), 0, 0);
-        if (token !== this._playToken) return; // closed or reopened meanwhile
+        if (token !== this._playToken) return;
         const shot = document.createElement("canvas"); // drawn once: round LEDs are too slow to redraw every 40 ms
         paintDisplay(shot, src, w, h, { led: this.led, grid: this.grid });
-        shots.push(shot);
+        shots[i] = shot;
         if (Object.keys(r.errors || {}).length) warnings++;
-      }
+        q("playInfo").textContent = `Rendering frames ${++rendered}/${frames.length}…`;
+      });
     } catch (e) { if (token === this._playToken) q("playInfo").textContent = "Preview failed: " + errText(e); return; }
+    if (token !== this._playToken) return;
 
     const order = playOrder(frames.length, this._spans());
     const ms = order.map((i) => Math.max(40, frames[i].duration_ms));
@@ -1621,7 +1659,7 @@ class LedPlaylistPanel extends HTMLElement {
           <div style="max-height:180px;overflow:auto"><table><tr><th>File</th><th>Size</th></tr>${this.images.map((i) => `<tr><td>${esc(i.id)}</td><td>${i.w}x${i.h}</td></tr>`).join("") || `<tr><td colspan=2 class="hint">None yet.</td></tr>`}</table></div></div>
         <div id="iMsg" class="hint" style="${err ? "color:var(--error-color,#c00)" : ""}">${esc(msg)}</div>
         <div class="row" style="justify-content:flex-end"><button id="iClose">Close</button></div>`;
-      const refresh = (r, m) => { this.images = r.images; this._renderLayerProps(); render(m); };
+      const refresh = (r, m) => { this.images = r.images; this.palettes.clear(); this._renderLayerProps(); render(m); };
       dlg.querySelector("#iClose").onclick = () => dlg.close();
       dlg.querySelector("#imgRescan").onclick = async () => { try { refresh(await this._ws("images", { entry_id: this.entryId }), "Rescanned"); } catch (e) { render(errText(e), true); } };
       dlg.querySelector("#imgWeather").onclick = async () => { try { const r = await this._ws("install_weather_icons", { entry_id: this.entryId }); refresh(r, `Installed ${r.installed} new, updated ${r.updated} icon(s)`); } catch (e) { render(errText(e), true); } };
@@ -1750,6 +1788,7 @@ class LedPlaylistPanel extends HTMLElement {
         const body = await r.json().catch(() => ({}));
         if (!r.ok) throw new Error(body.message || `Upload failed (HTTP ${r.status})`);
         this.images = body.images;
+        this.palettes.clear();
         this._renderLayerProps();
         q("gifPath").innerHTML = files(name);
         nameAfter(name);
@@ -1780,7 +1819,7 @@ class LedPlaylistPanel extends HTMLElement {
     list.splice(this.frameIdx + 1, 0, ...frames);
     if (times > 1) this._groups().push({ first: frames[0].id, last: frames[frames.length - 1].id, times: clamp(times, MIN_REPEAT, MAX_REPEAT) });
     this._fixGroups();
-    for (const f of frames) this.thumbs[f.id] = f.layers[0].png;
+    for (const f of frames) this.renders.set(f.id, { png: f.layers[0].png });
     this._setDirty(true);
     this._selectFrame(this.frameIdx + 1);
     this._status(`Added ${frames.length} frame(s). Undo with Ctrl+Z.`, "ok");

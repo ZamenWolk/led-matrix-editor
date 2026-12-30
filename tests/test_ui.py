@@ -274,3 +274,76 @@ def test_card(editor):
     expect(editor.panel.locator("#status")).to_contain_text("Published")
     editor.page.goto(editor.url + "/card")
     expect(editor.page.locator("led-playlist-card #info")).to_contain_text("/3")
+
+
+# ---- things must not blink or freeze while the server answers
+def slow(editor, ms=150):
+    """Delay every server call, as a real Home Assistant does, and log the render requests."""
+    editor.js(f"""const real = el._ws.bind(el); window.__log = []; window.__busy = 0;
+        el._ws = async (type, data) => {{ window.__log.push(type); window.__busy++; window.__peak = Math.max(window.__peak || 0, window.__busy);
+          await new Promise(r => setTimeout(r, {ms})); try {{ return await real(type, data); }} finally {{ window.__busy--; }} }};""")
+
+
+def watch(editor):
+    """Record, on every animation frame, what the eye would see disappear."""
+    editor.js("""const root = el.shadowRoot; window.__seen = [];
+        const tick = () => {
+          window.__seen.push({ boxes: Object.keys(el.boxes).length, feedback: root.getElementById('tplout')?.textContent.length || 0,
+            blank: [...root.querySelectorAll('#frames img')].filter(i => !i.getAttribute('src') || !i.complete || !i.naturalWidth).length });
+          window.__watch = requestAnimationFrame(tick);
+        };
+        tick();""")
+
+
+def seen(editor):
+    return editor.js("cancelAnimationFrame(window.__watch); return window.__seen;")
+
+
+def test_switching_frames_does_not_blink(editor):
+    for i in (1, 0):  # both frames have been shown once, and have a line of template feedback
+        editor.frames.nth(i).click()
+        editor.field("layer", "text").fill("{{ 'T%d' }}" % i)
+        expect(editor.panel.locator("#tplout")).to_contain_text(f"Renders now as: T{i}")
+    slow(editor)
+    watch(editor)
+    editor.frames.nth(1).click()
+    editor.page.wait_for_timeout(500)
+    states = seen(editor)
+    assert min(s["boxes"] for s in states) == 2
+    assert min(s["feedback"] for s in states) > 0
+
+
+def test_undo_keeps_the_thumbnails(editor):
+    editor.field("frame", "name").fill("Intro")
+    slow(editor)
+    watch(editor)
+    editor.panel.locator("#undo").click()
+    editor.page.wait_for_timeout(700)
+    states = seen(editor)
+    assert max(s["blank"] for s in states) == 0
+    assert min(s["boxes"] for s in states) == 2
+
+
+def test_preview_follows_a_drag(editor):
+    editor.panel.locator('[data-tool="move"]').click()
+    slow(editor, 40)
+    editor.page.mouse.move(*editor.pixel(3, 4))
+    editor.page.mouse.down()
+    for x in range(4, 44):
+        editor.page.mouse.move(*editor.pixel(x, 4))
+        editor.page.wait_for_timeout(16)
+    during = editor.js("return window.__log.filter(t => t === 'render_frame').length;")
+    peak = editor.js("return window.__peak;")
+    editor.page.mouse.up()
+    assert during >= 8
+    assert peak == 1  # one request at a time, so that a slow server is not flooded
+    expect(editor.field("layer", "x")).to_have_value("40")
+    editor.page.wait_for_timeout(300)
+    assert editor.js("return el.boxes[el.layerId][0];") == 40
+
+
+def test_player_renders_several_frames_at_once(editor):
+    slow(editor)
+    editor.panel.locator("#play").click()
+    expect(editor.panel.locator("#playInfo")).to_contain_text("Frame 1/3")
+    assert editor.js("return window.__peak;") > 1
