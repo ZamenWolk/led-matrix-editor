@@ -135,7 +135,7 @@ update:
     id: update_http_request_1
     source: https://${ota_auth}@${ota_host}/fw/${friendly_name}/manifest.json
     device_class: firmware
-    update_interval: never  # checked by start_network, then daily (see interval)
+    update_interval: never  # start_network sets it to 24h once the network has settled
 
 # ---- Outputs: the panel and the status LED ---------------------------------
 
@@ -199,7 +199,10 @@ script:
             mqtt.connected:
           timeout: 60s      # check for updates even if MQTT is broken
       - delay: 20s          # time for the retained playlist to arrive and be saved
-      - update.check: update_http_request_1
+      # First check within 5 s, then daily. Each one is a TLS handshake over 4G; MQTT can trigger one anytime.
+      - component.resume:
+          id: update_http_request_1
+          update_interval: 24h
   - id: apply_brightness
     then:
       - hub75.set_brightness:
@@ -254,10 +257,6 @@ interval:
     then:
       - lambda: |-
           if (hub75_playlist::tick()) id(display_hub75_1).update();
-  - interval: 24h         # each check is a TLS handshake over 4G; MQTT can trigger one anytime
-    startup_delay: 24h
-    then:
-      - update.check: update_http_request_1
 
 # ---- Inputs: buttons, knob and measurements --------------------------------
 
