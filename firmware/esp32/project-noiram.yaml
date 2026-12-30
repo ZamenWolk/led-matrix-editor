@@ -28,6 +28,7 @@ esphome:
       - component.update: display_hub75_1   # draw before lighting up the panel
       - script.execute: apply_brightness
       - component.update: playlist_version
+      - script.execute: start_network
 
 esp32:
   variant: ESP32S3
@@ -75,10 +76,6 @@ wifi:
   ssid: !secret wifi_ssid
   password: !secret wifi_password
   use_psram: true
-  on_connect:
-    then:
-      - delay: 15s
-      - mqtt.enable:
 
 time:
   - platform: sntp
@@ -86,7 +83,7 @@ time:
     update_interval: 2h
 
 mqtt:
-  enable_on_boot: false
+  enable_on_boot: false   # started by the start_network script
   broker: !secret project_noiram__mqtt_broker
   port: 8883
   tls: true             # port 8883 alone does not switch TLS on
@@ -138,7 +135,7 @@ update:
     id: update_http_request_1
     source: https://${ota_auth}@${ota_host}/fw/${friendly_name}/manifest.json
     device_class: firmware
-    update_interval: 24h    # each check is a TLS handshake over 4G; MQTT can trigger one anytime
+    update_interval: never  # checked by start_network, then daily (see interval)
 
 # ---- Outputs: the panel and the status LED ---------------------------------
 
@@ -189,6 +186,20 @@ globals:
     initial_value: "${encoder_step}"
 
 script:
+  # Heavy network work one step at a time, so two TLS handshakes never overlap at boot.
+  - id: start_network
+    then:
+      - wait_until:
+          condition:
+            wifi.connected:
+      - delay: 15s
+      - mqtt.enable:
+      - wait_until:
+          condition:
+            mqtt.connected:
+          timeout: 60s      # check for updates even if MQTT is broken
+      - delay: 20s          # time for the retained playlist to arrive and be saved
+      - update.check: update_http_request_1
   - id: apply_brightness
     then:
       - hub75.set_brightness:
@@ -243,6 +254,10 @@ interval:
     then:
       - lambda: |-
           if (hub75_playlist::tick()) id(display_hub75_1).update();
+  - interval: 24h         # each check is a TLS handshake over 4G; MQTT can trigger one anytime
+    startup_delay: 24h
+    then:
+      - update.check: update_http_request_1
 
 # ---- Inputs: buttons, knob and measurements --------------------------------
 
