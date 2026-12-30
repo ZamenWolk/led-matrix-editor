@@ -1,5 +1,6 @@
 // The full preview: plays the playlist with its real timings.
-import { playOrder, loadImage, eachLimit, PARALLEL_RENDERS, errText } from "./util.js";
+import { loadImage, eachLimit, PARALLEL_RENDERS, errText } from "./util.js";
+import { playOrder } from "./playlist.js";
 import { paintDisplay } from "./display.js";
 
 /** Animate the playlist as the panel plays it: every frame for its display time, repeat groups unrolled, looping. */

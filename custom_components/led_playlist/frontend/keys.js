@@ -23,6 +23,6 @@ export function handleKey(ed, e) {
     e.preventDefault();
     const s = e.shiftKey ? 8 : 1;
     ed.mutate(`nudge:${l.id}`, () => { l.x += d[0] * s; l.y += d[1] * s; });
-    ed.syncXY(l);
+    ed.render();
   }
 }

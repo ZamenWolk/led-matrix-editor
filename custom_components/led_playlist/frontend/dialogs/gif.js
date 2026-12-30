@@ -1,5 +1,6 @@
 // Import an animated picture as frames.
-import { esc, clamp, MIN_REPEAT, loadImage, errText, MAX_REPEAT } from "../util.js";
+import { esc, clamp, loadImage, errText } from "../util.js";
+import { MIN_REPEAT, MAX_REPEAT } from "../playlist.js";
 import { paintDisplay } from "../display.js";
 
 export function openGif(ed) {
@@ -101,9 +102,7 @@ export function openGif(ed) {
       const r = await ed.hassFetch(`/api/led_playlist/image_upload/${encodeURIComponent(ed.entryId)}?name=${encodeURIComponent(name)}`, { method: "POST", body: f });
       const body = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(body.message || `Upload failed (HTTP ${r.status})`);
-      ed.images = body.images;
-      ed.palettes.clear();
-      ed.renderLayerProps();
+      ed.setImages(body.images);
       q("gifPath").innerHTML = files(name);
       nameAfter(name);
       convert();

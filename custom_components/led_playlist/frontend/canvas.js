@@ -83,7 +83,7 @@ export function bindCanvas(ed) {
     if (ed.tool === "move") {
       const l = hitText(ed, x, y);
       if (!l) return;
-      if (ed.layerId !== l.id) { ed.layerId = l.id; ed.renderLayers(); ed.renderLayerProps(); }
+      if (ed.layerId !== l.id) { ed.layerId = l.id; ed.render(); }
       ed.pushUndo();
       drag = { kind: "move", l, sx: x, sy: y, ox: l.x, oy: l.y };
       return;
@@ -112,7 +112,7 @@ export function bindCanvas(ed) {
         drag.l.x = nx; drag.l.y = ny;
         const b = ed.boxes[drag.l.id]; if (b) { b[0] = nx; b[1] = ny; }
         ed.setDirty(true); ed.paint();
-        ed.syncXY(drag.l);
+        ed.render();
         ed.renderWhileDragging();
       }
     }

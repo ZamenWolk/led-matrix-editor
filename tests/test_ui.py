@@ -423,3 +423,30 @@ def test_fields_follow_the_model(editor):
 def test_reorder_frames_by_dragging(editor):
     editor.frames.nth(0).drag_to(editor.frames.nth(2))
     expect(editor.frames.nth(2)).to_contain_text("Frame 1")
+
+
+def test_icon_search(editor):
+    editor.panel.locator("#addIcon").click()
+    # the dev server has no Material Design Icons: stand in for that one call
+    editor.js("""const real = el.ws.bind(el);
+        el.ws = async (type, data) => type === 'icon_search' ? { icons: [{ name: 'home', path: 'M4 4H20V20H4Z' }] } : real(type, data);
+        el.iconsAvailable = true; el.render();""")
+    editor.panel.locator("#iconQ").fill("ho")
+    assert editor.panel.locator('[data-icon="home"] path').bounding_box()["width"] > 0  # drawn, so a real SVG
+    editor.panel.locator('[data-icon="home"]').click()
+    expect(editor.field("layer", "icon")).to_have_value("mdi:home")
+
+
+def test_touch_steppers_on_a_phone(editor):
+    editor.page.set_viewport_size({"width": 390, "height": 844})
+    x = editor.field("layer", "x")
+    plus = x.locator("xpath=..").locator('.st[data-dir="1"]')
+    plus.click()
+    expect(x).to_have_value("1")
+    editor.layers.nth(0).locator(".nm").click()  # another layer: its fields get their own buttons, once
+    editor.layers.nth(1).locator(".nm").click()
+    expect(x.locator("xpath=..").locator(".st")).to_have_count(2)
+    expect(x).to_have_value("1")
+    editor.field("frame", "duration_s").locator("xpath=..").locator('.st[data-dir="1"]').click()
+    expect(editor.frames.nth(0)).to_contain_text("1.05s")
+    assert editor.panel.locator(".stepper .stepper").count() == 0

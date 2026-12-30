@@ -21,7 +21,7 @@ export function openImages(ed) {
         <div style="max-height:180px;overflow:auto"><table><tr><th>File</th><th>Size</th></tr>${ed.images.map((i) => `<tr><td>${esc(i.id)}</td><td>${i.w}x${i.h}</td></tr>`).join("") || `<tr><td colspan=2 class="hint">None yet.</td></tr>`}</table></div></div>
       <div id="iMsg" class="hint" style="${err ? "color:var(--error-color,#c00)" : ""}">${esc(msg)}</div>
       <div class="row" style="justify-content:flex-end"><button id="iClose">Close</button></div>`;
-    const refresh = (r, m) => { ed.images = r.images; ed.palettes.clear(); ed.renderLayerProps(); render(m); };
+    const refresh = (r, m) => { ed.setImages(r.images); render(m); };
     dlg.querySelector("#iClose").onclick = () => dlg.close();
     dlg.querySelector("#imgRescan").onclick = async () => { try { refresh(await ed.ws("images", { entry_id: ed.entryId }), "Rescanned"); } catch (e) { render(errText(e), true); } };
     dlg.querySelector("#imgWeather").onclick = async () => { try { const r = await ed.ws("install_weather_icons", { entry_id: ed.entryId }); refresh(r, `Installed ${r.installed} new, updated ${r.updated} icon(s)`); } catch (e) { render(errText(e), true); } };

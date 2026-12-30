@@ -1,5 +1,6 @@
 // Create, rename, duplicate and delete playlists.
-import { esc, copyName, errText } from "../util.js";
+import { esc, errText } from "../util.js";
+import { copyName } from "../playlist.js";
 
 export function openPlaylists(ed) {
   const dlg = ed.$("plDlg");

@@ -24,7 +24,7 @@ export function openFonts(ed) {
       <div class="row" style="justify-content:flex-end"><button id="fClose">Close</button></div>`;
     dlg.querySelector("#fClose").onclick = () => dlg.close();
     dlg.querySelector("#rescan").onclick = async () => {
-      try { const r = await ed.ws("fonts", { entry_id: ed.entryId, rescan: true }); ed.fonts = r.fonts; ed.renderLayerProps(); render(`Found ${r.fonts.length} font(s)`); } catch (e) { render(errText(e), true); }
+      try { const r = await ed.ws("fonts", { entry_id: ed.entryId, rescan: true }); ed.fonts = r.fonts; ed.render(); render(`Found ${r.fonts.length} font(s)`); } catch (e) { render(errText(e), true); }
     };
     dlg.querySelector("#gfAdd").onclick = async () => {
       const family = dlg.querySelector("#gfFam").value.trim();
@@ -33,7 +33,7 @@ export function openFonts(ed) {
       msgEl.textContent = "Downloading…";
       try {
         const r = await ed.ws("font_google", { entry_id: ed.entryId, family, weight: Number(dlg.querySelector("#gfW").value), italic: dlg.querySelector("#gfI").checked });
-        ed.fonts = r.fonts; ed.renderLayerProps(); render(`Added ${family}`);
+        ed.fonts = r.fonts; ed.render(); render(`Added ${family}`);
       } catch (e) { render(errText(e), true); }
     };
   };

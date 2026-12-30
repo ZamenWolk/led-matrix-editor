@@ -1,5 +1,6 @@
 // The Lovelace card: cycles through what is on the display.
-import { WS, esc, clamp, spansFromFlags, playOrder, loadImage, errText } from "./util.js";
+import { WS, esc, clamp, loadImage, errText } from "./util.js";
+import { spansFromFlags, playOrder } from "./playlist.js";
 import { paintDisplay, SHARED_CSS } from "./display.js";
 
 /* ============================================================== Card */

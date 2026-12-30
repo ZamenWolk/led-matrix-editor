@@ -1,7 +1,14 @@
-// The editor panel: its state, and the frame and layer operations.
-import { WS, SCALE, SIDE_BY_SIDE, uid, esc, clamp, copyName, MIN_REPEAT, playOrder, loadImage, eachLimit, PARALLEL_RENDERS, errText, MAX_REPEAT } from "./util.js";
+// The editor panel: its state, and the operations the views and input modules call.
+import { render as renderInto } from "./vendor/lit.js";
+import { WS, SCALE, SIDE_BY_SIDE, uid, esc, clamp, loadImage, eachLimit, PARALLEL_RENDERS, errText } from "./util.js";
+import { clampTimes, copyName, fitToDisplay, fixGroups, groupSpans, moveFrame, newLayer, playOrder, removeFrame } from "./playlist.js";
 import { paintDisplay } from "./display.js";
 import { PANEL_HTML } from "./template.js";
+import { frameList } from "./views/frame-list.js";
+import { frameProps } from "./views/frame-props.js";
+import { layerList } from "./views/layer-list.js";
+import { layerProps } from "./views/layer-props.js";
+import { paletteSource } from "./views/image-layer.js";
 import { bindSteppers } from "./steppers.js";
 import { bindCanvas } from "./canvas.js";
 import { handleKey } from "./keys.js";
@@ -45,11 +52,12 @@ export class LedPlaylistPanel extends HTMLElement {
     this.images = [];
     this.imagesDir = "";
     this.roles = {};
-    this._palette = [];
-    this._palPath = null;
-    this._showRoles = false;
+    this.showRoles = false;
+    this.extraColours = new Map(); // layer id -> source colours added by hand
+    this.iconSearch = null;
     this.renders = new Map(); // frame id -> last server render {stamp, png, boxes, errors, resolved}, shown until a newer one is in
     this.palettes = new Map(); // image path -> its colours
+    this._palettesAsked = new Set();
     this.boxes = {};
     this.errors = {};
     this.resolved = {};
@@ -228,10 +236,8 @@ export class LedPlaylistPanel extends HTMLElement {
     $("zoom").onchange = (e) => { this.zoom = e.target.value; this._applyZoom(); };
     for (const q of ["(max-width:900px)", SIDE_BY_SIDE]) window.matchMedia(q).addEventListener("change", () => this._applyZoom()); // rotate / resize
     $("swatches").addEventListener("click", (e) => { const s = e.target.closest("[data-c]"); if (s) this.setColor(s.dataset.c, true); });
-    $("frames").addEventListener("click", (e) => { const f = e.target.closest("[data-i]"); if (f) this.selectFrame(Number(f.dataset.i), false, e.shiftKey); });
     this._bindDrag();
     bindCanvas(this);
-    this._bindProps();
     this._syncToolbar();
     this._renderSwatches();
   }
@@ -316,6 +322,7 @@ export class LedPlaylistPanel extends HTMLElement {
     this.pix.clear();
     this.dirtyPix.clear();
     this._lastKey = null;
+    this.shadowRoot.activeElement?.blur(); // a field being typed in would keep its old value
     this.setDirty(true);
     await this.selectFrame(this.frameIdx, true);
     this._ensureThumbs();
@@ -346,46 +353,35 @@ export class LedPlaylistPanel extends HTMLElement {
     let l = this.layer;
     if (l && l.type === "pixels") return l;
     l = [...this.frame.layers].reverse().find((x) => x.type === "pixels");
-    if (l) { this.layerId = l.id; this.renderLayers(); this.renderLayerProps(); return l; }
+    if (l) { this.layerId = l.id; this.render(); return l; }
     if (!create) return null;
     return this._addLayer("pixels", true);
   }
 
   /* --------------------------------------------------------------- repeat groups */
+  spans() { return groupSpans(this.playlist); }
+  fixGroups() { fixGroups(this.playlist); }
   groups() { return (this.playlist.groups ||= []); }
-  // Groups as frame index spans [{a, b, times, g}], in playlist order. Invalid ones are not returned.
-  spans() {
-    const pos = new Map(this.playlist.frames.map((f, i) => [f.id, i]));
-    const spans = [];
-    for (const g of this.groups()) {
-      const a = pos.get(g.first), b = pos.get(g.last);
-      if (a === undefined || b === undefined || a > b || !(g.times >= MIN_REPEAT)) continue;
-      spans.push({ a, b, times: Math.min(MAX_REPEAT, Math.round(g.times)), g });
-    }
-    spans.sort((x, y) => x.a - y.a);
-    const kept = [];
-    for (const s of spans) if (!kept.length || s.a > kept[kept.length - 1].b) kept.push(s); // an overlapping group is dropped
-    return kept;
-  }
-  _spanAt(i) { return this.spans().find((s) => i >= s.a && i <= s.b); }
-  // Drop the groups that stopped making sense (a frame was deleted or moved out of order, or two overlap).
-  fixGroups() { this.playlist.groups = this.spans().map((s) => s.g); }
-  _makeGroup(a, b, times) {
+  makeGroup(a, b, times) {
     if (!(a >= 0 && b < this.playlist.frames.length && a <= b)) { this.status("Pick an existing range of frames", "err"); return; }
     if (this.spans().some((s) => a <= s.b && b >= s.a)) { this.status("Those frames are already in a repeat group", "err"); return; }
     this.pushUndo();
     const fr = this.playlist.frames;
-    this.groups().push({ first: fr[a].id, last: fr[b].id, times: clamp(Math.round(times) || MIN_REPEAT, MIN_REPEAT, MAX_REPEAT) });
+    this.groups().push({ first: fr[a].id, last: fr[b].id, times: clampTimes(times) });
     this.fixGroups();
     this.rangeFrom = null;
     this.setDirty(true);
-    this._renderFrames(); this._renderFrameProps();
+    this.render();
   }
-  _ungroup(g) {
+  ungroup(group) {
     this.pushUndo();
-    this.playlist.groups = this.groups().filter((x) => x !== g);
+    this.playlist.groups = this.groups().filter((g) => g !== group);
     this.setDirty(true);
-    this._renderFrames(); this._renderFrameProps();
+    this.render();
+  }
+  setGroupTimes(group, times) {
+    this.mutate(`group:${group.first}:times`, () => { group.times = clampTimes(times); });
+    this.render();
   }
 
   /* --------------------------------------------------------------- frames */
@@ -401,13 +397,15 @@ export class LedPlaylistPanel extends HTMLElement {
     const last = this.renders.get(f.id);
     this.boxes = structuredClone(last?.boxes || {}); this.errors = last?.errors || {}; this.resolved = last?.resolved || {};
     if (last) { try { this.comp.getContext("2d").drawImage(await loadImage(last.png), 0, 0); } catch (_) {} }
-    this._renderFrames(); this._renderFrameProps(); this.renderLayers(); this.renderLayerProps();
+    this.render();
     this._applyZoom(); this.paint(); this.requestRender(true);
   }
-  _blankFrame(name) {
+  _emptyPng() {
     const c = document.createElement("canvas"); c.width = this.w; c.height = this.h;
-    return { id: uid(), name, duration_ms: 3000, background: "#000000", layers: [{ id: uid(), type: "pixels", name: "Pixels", visible: true, png: c.toDataURL("image/png") }] };
+    return c.toDataURL("image/png");
   }
+  _newLayer(type) { return newLayer(type, { id: uid(), width: this.w, png: type === "pixels" ? this._emptyPng() : undefined }); }
+  _blankFrame(name) { return { id: uid(), name, duration_ms: 3000, background: "#000000", layers: [this._newLayer("pixels")] }; }
   _addFrame() {
     this.pushUndo();
     const f = this._blankFrame(`Frame ${this.playlist.frames.length + 1}`);
@@ -433,14 +431,7 @@ export class LedPlaylistPanel extends HTMLElement {
   _delFrame() {
     if (this.playlist.frames.length < 2) { this.status("A playlist needs at least one frame", "err"); return; }
     this.pushUndo();
-    const gone = this.frame.id, fr = this.playlist.frames;
-    for (const g of this.groups()) { // a group follows its remaining frames; one without any disappears
-      if (g.first === gone && g.last === gone) g.times = 0;
-      else if (g.first === gone) g.first = fr[this.frameIdx + 1].id;
-      else if (g.last === gone) g.last = fr[this.frameIdx - 1].id;
-    }
-    this.playlist.frames.splice(this.frameIdx, 1);
-    this.fixGroups();
+    removeFrame(this.playlist, this.frameIdx);
     this.setDirty(true);
     this.selectFrame(Math.min(this.frameIdx, this.playlist.frames.length - 1));
   }
@@ -448,29 +439,19 @@ export class LedPlaylistPanel extends HTMLElement {
     const n = this.playlist.frames.length;
     if (from === to || to < 0 || to >= n) return;
     this.pushUndo();
-    const [f] = this.playlist.frames.splice(from, 1);
-    this.playlist.frames.splice(to, 0, f);
-    this.fixGroups();
+    moveFrame(this.playlist, from, to);
     this.frameIdx = to;
     this.setDirty(true);
-    this._renderFrames(); this._renderFrameProps();
+    this.render();
   }
-  _renderFrames() {
-    const fr = this.playlist.frames;
-    const spans = this.spans();
-    const lo = this.rangeFrom == null ? -1 : Math.min(this.rangeFrom, this.frameIdx), hi = this.rangeFrom == null ? -1 : Math.max(this.rangeFrom, this.frameIdx);
-    this.$("frames").innerHTML = fr.map((f, i) => {
-      const g = spans.find((s) => i >= s.a && i <= s.b);
-      const cls = [i === this.frameIdx ? "sel" : "", i >= lo && i <= hi && lo !== hi ? "inrange" : "", g ? "ingroup" : "", g && i === g.a ? "gfirst" : "", g && i === g.b ? "glast" : ""].join(" ");
-      const tag = g && i === g.b ? `<span class="rep" title="This group of frames plays ${g.times} times in a row">:| &times;${g.times}</span>` : g && i === g.a ? `<span class="rep" title="Start of a repeat group">|:</span>` : "";
-      return `
-      <div class="frame ${cls}" data-i="${i}" draggable="true">
-        <img ${this.renders.has(f.id) ? `src="${this.renders.get(f.id).png}"` : ""} alt="">${tag}
-        <div class="cap"><span>${i + 1}. ${esc(f.name)}</span><span>${(f.duration_ms / 1000).toFixed(f.duration_ms % 1000 ? 2 : 0)}s</span></div>
-      </div>`;
-    }).join("");
-    const total = playOrder(fr.length, spans).reduce((a, i) => a + fr[i].duration_ms, 0);
-    this.$("loopInfo").textContent = `${fr.length} frame(s)${spans.length ? `, ${spans.length} repeat group(s)` : ""}, loop ${(total / 1000).toFixed(1)} s`;
+  setFrame(key, value) {
+    const frame = this.frame;
+    this.mutate(`frame:${frame.id}:${key}`, () => { frame[key] = value; }, { immediate: key === "background" });
+    this.render();
+  }
+  setAllDurations() {
+    this.mutate("alldur", () => this.playlist.frames.forEach((f) => (f.duration_ms = this.frame.duration_ms)));
+    this.render();
   }
   _bindDrag() {
     const list = this.$("frames");
@@ -492,376 +473,106 @@ export class LedPlaylistPanel extends HTMLElement {
         const r = await this.ws("render_frame", { entry_id: this.entryId, frame: f });
         if (token !== this._thumbToken) return;
         this.renders.set(f.id, { ...r, stamp });
-        this._showThumb(f);
+        this.render();
       });
     } catch (_) { /* the preview reports errors, a missing thumbnail is enough here */ }
   }
-  _showThumb(frame) {
-    const img = this.shadowRoot.querySelector(`.frame[data-i="${this.playlist.frames.indexOf(frame)}"] img`);
-    if (img) img.src = this.renders.get(frame.id).png;
-  }
 
-  /* ----------------------------------------------------------- properties */
-  _renderFrameProps() {
-    const f = this.frame;
-    if (!f) return;
-    this.$("frameProps").innerHTML = `
-      <h4>Frame</h4>
-      <div class="row">
-        <label style="flex:2">Name<input type="text" data-scope="frame" data-k="name" value="${esc(f.name)}"></label>
-        <label>Time (s)<input type="number" min="0.04" max="3600" step="0.05" data-scope="frame" data-k="duration_s" value="${f.duration_ms / 1000}"></label>
-      </div>
-      <div class="row">
-        <label class="inline">Background <input type="color" data-scope="frame" data-k="background" value="${f.background}"></label>
-        <button data-act="allDur" title="Use this display time for every frame">Time to all</button>
-      </div>
-      ${this._groupProps()}`;
-  }
-  _groupProps() {
-    const n = this.playlist.frames.length, g = this._spanAt(this.frameIdx);
-    if (g) {
-      return `<h4>Repeat group</h4>
-      <div class="row">
-        <span class="hint" style="flex:2">Frames ${g.a + 1} to ${g.b + 1} play in a row, then the playlist goes on.</span>
-        <label>Times<input type="number" min="${MIN_REPEAT}" max="${MAX_REPEAT}" step="1" data-scope="group" data-k="times" value="${g.times}"></label>
-        <button data-act="ungroup" title="Play these frames once again">Ungroup</button>
-      </div>`;
-    }
-    const a = this.rangeFrom == null ? this.frameIdx : Math.min(this.rangeFrom, this.frameIdx);
-    const b = this.rangeFrom == null ? Math.min(this.frameIdx + 1, n - 1) : Math.max(this.rangeFrom, this.frameIdx);
-    return `<h4>Repeat group</h4>
-      <div class="row">
-        <label>From<input type="number" id="grpFrom" min="1" max="${n}" step="1" value="${a + 1}"></label>
-        <label>To<input type="number" id="grpTo" min="1" max="${n}" step="1" value="${b + 1}"></label>
-        <label>Times<input type="number" id="grpTimes" min="${MIN_REPEAT}" max="${MAX_REPEAT}" step="1" value="2"></label>
-        <button data-act="group" title="Play frames From to To in a row, Times times, then go on (like a repeat sign on a music sheet). Shift-click frames to pick the range.">Group</button>
-      </div>`;
-  }
-  renderLayers() {
-    const f = this.frame;
-    if (!f) return;
-    const rows = [...f.layers].reverse().map((l) => `
-      <div class="layer ${l.id === this.layerId ? "sel" : ""} ${l.visible ? "" : "hidden"}" data-id="${l.id}">
-        <button data-act="vis" title="Show / hide">${l.visible ? "&#128065;" : "&ndash;"}</button>
-        <span class="nm">${{ text: "T ", image: "&#9654; ", icon: "&#9733; ", pixels: "&#9638; " }[l.type] || ""}${esc(l.name)}</span>
-        <button data-act="up" title="Move up">&uarr;</button><button data-act="down" title="Move down">&darr;</button>
-        <button data-act="dup" title="Duplicate">&#10064;</button><button data-act="del" title="Delete">&times;</button>
-      </div>`);
-    this.$("layerList").innerHTML = rows.join("") || `<div class="hint">No layers: add one below.</div>`;
-  }
-  renderLayerProps() {
-    this._palPath = null;
-    const l = this.layer;
-    const box = this.$("layerProps");
-    if (!l) { box.innerHTML = `<div class="hint">Select a layer.</div>`; return; }
-    if (l.type === "pixels") {
-      box.innerHTML = `<h4>Pixel layer</h4>
-        <label class="hint">Name<input type="text" data-scope="layer" data-k="name" value="${esc(l.name)}" style="width:100%"></label>
-        <div class="row"><button data-act="clearLayer">Clear layer</button></div>
-        <div class="hint">Paint with Pencil / Eraser / Fill. Transparent pixels show what is underneath.</div>`;
-      return;
-    }
-    if (l.type === "image") { this._renderImageProps(l); return; }
-    if (l.type === "icon") { this._renderIconProps(l); return; }
-    const fonts = this._fontOptions(l.font);
-    const num = (k, label, min, max) => `<label>${label}<input type="number" data-scope="layer" data-k="${k}" min="${min}" max="${max}" value="${l[k]}"></label>`;
-    const opt = (k, v, t) => `<option value="${v}" ${l[k] === v ? "selected" : ""}>${t}</option>`;
-    box.innerHTML = `<h4>Text layer</h4>
-      <label class="hint">Name<input type="text" data-scope="layer" data-k="name" value="${esc(l.name)}" style="width:100%"></label>
-      <label class="hint">Text (Home Assistant template, evaluated when you publish)<textarea id="txt" data-scope="layer" data-k="text" spellcheck="false">${esc(l.text)}</textarea></label>
-      <div class="row"><input type="text" id="entPick" list="ents" placeholder="entity_id" style="flex:1"><button data-act="insEnt">Insert state</button></div>
-      <div class="chips">
-        <button data-snip="{{ now().strftime('%H:%M') }}">time</button>
-        <button data-snip="{{ now().strftime('%d/%m') }}">date</button>
-        <button data-snip="{{ states('sensor.x') | round(1) }}">round</button>
-        <button data-snip="{{ state_attr('weather.home','temperature') }}">attr</button>
-        <button data-snip="{% if is_state('x.y','on') %}ON{% else %}OFF{% endif %}">if</button>
-      </div>
-      <div class="row" style="align-items:center">
-        <input type="color" id="tagColor" value="#ff0000" title="Colour for the selected text">
-        <button data-act="tagColor" title="Wrap the selected text in a colour tag, [c=#rrggbb]...[/c]">Colour selection</button>
-        <span class="hint" style="flex:1">Write <code>[c=#f00]red[/c]</code> to colour part of the text. A tag can hold a template, e.g. <code>[c={{ '#f00' if is_state('x.y','on') else '#0f0' }}]</code>. Type <code>[[c=</code> to show a tag as text.</span>
-      </div>
-      <div id="tplout" class="hint"></div>
-      <div class="row">
-        <label style="flex:2">Font<select data-scope="layer" data-k="font">${fonts}</select></label>
-        ${num("size", "Size (px)", 3, 256)}
-        <label class="inline"><input type="color" data-scope="layer" data-k="color" value="${l.color}"></label>
-      </div>
-      <div class="row">
-        <label>Align<select data-scope="layer" data-k="align">${opt("align", "left", "Left")}${opt("align", "center", "Center")}${opt("align", "right", "Right")}</select></label>
-        <label>Vertical<select data-scope="layer" data-k="valign">${opt("valign", "top", "Top")}${opt("valign", "middle", "Middle")}${opt("valign", "bottom", "Bottom")}</select></label>
-      </div>
-      <div class="row">
-        <label class="inline"><input type="checkbox" data-scope="layer" data-k="antialias" ${l.antialias ? "checked" : ""}> Anti-aliased</label>
-        <label class="inline"><input type="checkbox" data-scope="layer" data-k="wrap" ${l.wrap ? "checked" : ""}> Wrap</label>
-      </div>
-      <div class="row">${num("x", "X", -2048, 2048)}${num("y", "Y", -2048, 2048)}${num("w", "Box W", 1, 4096)}${num("h", "Box H (0=auto)", 0, 4096)}</div>
-      <div class="row">${num("line_spacing", "Line spacing", -20, 100)}
-        <label style="flex:2" title="Shown instead when the template fails or gives unavailable / unknown">Fallback<input type="text" data-scope="layer" data-k="fallback" value="${esc(l.fallback ?? "--")}"></label></div>`;
+  /* -------------------------------------------------------------- panels */
+  /** Bring the frame list and both property panels up to date; only what changed is touched in the page. */
+  render() {
+    if (!this.frame) return;
     this._fillEntityList();
-    this._updateLayerFeedback();
-  }
-  _fontOptions(current) {
-    const groups = {};
-    for (const f of this.fonts) (groups[f.source] ||= []).push(f);
-    let html = `<option value="" ${current === "" ? "selected" : ""}>Built-in (default)</option>`;
-    for (const [src, list] of Object.entries(groups)) {
-      html += `<optgroup label="${esc(src === "google" ? "Google Fonts" : src === "fonts" ? "Local (config/led_playlist/fonts)" : "Extra directory")}">`;
-      html += list.map((f) => `<option value="${esc(f.id)}" ${current === f.id ? "selected" : ""}>${esc(f.family)} ${esc(f.style)}</option>`).join("");
-      html += `</optgroup>`;
-    }
-    if (current && !this.fonts.some((f) => f.id === current)) html += `<option value="${esc(current)}" selected>(missing) ${esc(current)}</option>`;
-    return html;
+    renderInto(frameList(this), this.$("frames"));
+    renderInto(frameProps(this), this.$("frameProps"));
+    renderInto(layerList(this), this.$("layerList"));
+    renderInto(layerProps(this), this.$("layerProps"));
+    const fr = this.playlist.frames, spans = this.spans();
+    const total = playOrder(fr.length, spans).reduce((sum, i) => sum + fr[i].duration_ms, 0);
+    this.$("loopInfo").textContent = `${fr.length} frame(s)${spans.length ? `, ${spans.length} repeat group(s)` : ""}, loop ${(total / 1000).toFixed(1)} s`;
+    this._loadPalette();
   }
   _fillEntityList() {
-    const dl = this.$("ents");
-    if (dl.childElementCount || !this._hass) return;
-    dl.innerHTML = Object.keys(this._hass.states).sort().slice(0, 4000).map((e) => `<option value="${esc(e)}">`).join("");
+    const list = this.$("ents");
+    if (list.childElementCount || !this._hass) return;
+    list.innerHTML = Object.keys(this._hass.states).sort().slice(0, 4000).map((e) => `<option value="${esc(e)}">`).join("");
   }
-  _updateLayerFeedback() {
+  /** Fetch the colours of the selected image, once per file. */
+  async _loadPalette() {
     const l = this.layer;
-    const out = this.$("tplout");
-    if (!out || !l) return;
-    const warn = this.errors[l.id];
-    const shown = this.resolved[l.id];
-    if (l.type === "text") {
-      out.className = warn ? "err" : "hint";
-      out.textContent = (warn ? "Warning: " + warn + "\n" : "") + (shown !== undefined ? "Renders now as: " + shown + "  (frozen on the display when you publish)" : "");
-    } else if (l.type === "icon") {
-      out.className = warn ? "err" : "hint";
-      out.textContent = (warn ? "Warning: " + warn + "\n" : "") + (shown !== undefined && !(warn && warn.includes("left out")) ? "Using icon: " + shown + "  (evaluated when you publish)" : "");
-    } else if (l.type === "image") {
-      out.className = warn ? "err" : "hint";
-      const box = this.boxes[l.id];
-      const sz = this.$("imgsize");
-      if (sz) sz.textContent = box ? `Drawn at ${box[2]} x ${box[3]} px` : "";
-      out.textContent = (warn ? "Warning: " + warn + "\n" : "") + (shown !== undefined && !(warn && warn.includes("left out")) ? "Using file: " + shown + "  (path is evaluated when you publish)" : "");
-      this._refreshPalette();
+    if (l?.type !== "image") return;
+    const path = paletteSource(this, l);
+    if (!path || this.palettes.has(path) || this._palettesAsked.has(path)) return;
+    this._palettesAsked.add(path);
+    try { this.palettes.set(path, (await this.ws("image_palette", { entry_id: this.entryId, path })).palette); } catch (_) { this.palettes.set(path, []); }
+    this._palettesAsked.delete(path);
+    this.render();
+  }
+  /** The image files changed: their colours have to be read again. */
+  setImages(images) {
+    this.images = images;
+    this.palettes.clear();
+    this.render();
+  }
+
+  /* ---------------------------------------------------- layer properties */
+  selectLayer(id) {
+    this.layerId = id;
+    this.render();
+    this.paint();
+  }
+  setLayer(key, value) {
+    const l = this.layer;
+    const immediate = ["font", "path", "icon", "fallback", "fit", "resize"].includes(key);
+    this.mutate(`layer:${l.id}:${key}`, () => { l[key] = value; }, { immediate });
+    const box = this.boxes[l.id];
+    if (l.type === "image" && key === "fit" && value !== "scale" && box) { // start from the size it has now
+      this.mutate(`layer:${l.id}:size`, () => { l.w = clamp(box[2], 1, 1024); l.h = clamp(box[3], 1, 1024); }, { immediate });
     }
+    this.render();
   }
-  async _refreshPalette() {
+  pickFile(key, file) {
     const l = this.layer;
-    if (!l || l.type !== "image") return;
-    const path = this.resolved[l.id] ?? l.path;
-    if (!path || path === this._palPath) return;
-    this._palPath = path;
-    let palette = this.palettes.get(path);
-    if (!palette) {
-      try { palette = (await this.ws("image_palette", { entry_id: this.entryId, path })).palette; this.palettes.set(path, palette); } catch (_) { palette = []; }
-    }
-    if (path !== this._palPath) return; // another layer or file meanwhile
-    this._palette = palette;
-    this._renderRecolor();
+    if (!l || !file) return;
+    this.mutate(`pick:${l.id}:${key}`, () => {
+      l[key] = file;
+      if (key === "path") fitToDisplay(l, this.images.find((i) => i.id === file), this.w, this.h);
+    }, { immediate: true });
+    this.render();
   }
-  _renderIconProps(l) {
-    const num = (k, label, min, max) => `<label>${label}<input type="number" data-scope="layer" data-k="${k}" min="${min}" max="${max}" step="1" value="${l[k]}"></label>`;
-    this.$("layerProps").innerHTML = `<h4>Icon layer</h4>
-      <label class="hint">Name<input type="text" data-scope="layer" data-k="name" value="${esc(l.name)}" style="width:100%"></label>
-      <label class="hint">Icon (<code>mdi:name</code>; template allowed)<input type="text" data-scope="layer" data-k="icon" value="${esc(l.icon)}" style="width:100%" placeholder="mdi:thermometer or {{ state_attr('sensor.x', 'icon') }}"></label>
-      <label class="hint">Search Material Design Icons<input type="search" id="iconQ" placeholder="weather, thermometer, wifi..." style="width:100%" ${this.iconsAvailable ? "" : "disabled"}></label>
-      <div id="iconRes" style="display:flex;flex-wrap:wrap;gap:4px;max-height:170px;overflow:auto">${this.iconsAvailable ? "" : `<span class="hint">Material icons are not available on this Home Assistant.</span>`}</div>
-      <label class="hint" title="Used when the template fails or the icon does not exist">Fallback icon<input type="text" data-scope="layer" data-k="fallback" value="${esc(l.fallback)}" style="width:100%" placeholder="mdi:help-circle-outline"></label>
-      <div id="tplout" class="hint"></div>
-      <div class="row">${num("size", "Size (px)", 6, 256)}${num("x", "X", -2048, 2048)}${num("y", "Y", -2048, 2048)}
-        <label>Colour<input type="color" data-scope="layer" data-k="color" value="${l.color}"></label></div>
-      <label class="inline"><input type="checkbox" data-scope="layer" data-k="antialias" ${l.antialias ? "checked" : ""}> Anti-aliased</label>
-      <div class="hint">One colour per icon. Thin strokes look better anti-aliased; untick it for hard-edged pixels. For a multi-colour picture use an image layer. An entity's own icon: <code>{{ state_attr('sensor.x', 'icon') }}</code>.</div>`;
-    const q = this.$("iconQ");
-    let timer = 0;
-    const run = async () => {
-      const res = this.$("iconRes");
-      const text = q.value.trim();
-      if (!text) { res.innerHTML = ""; return; }
-      try {
-        const r = await this.ws("icon_search", { entry_id: this.entryId, query: text });
-        if (q.value.trim() !== text) return; // a newer query is already running
-        res.innerHTML = r.icons.length
-          ? r.icons.map((i) => `<button data-icon="${esc(i.name)}" title="${esc(i.name)}" style="padding:4px"><svg viewBox="0 0 24 24" width="26" height="26"><path d="${esc(i.path)}" fill="currentColor"></path></svg></button>`).join("")
-          : `<span class="hint">No icon found.</span>`;
-      } catch (e) { res.innerHTML = `<span class="hint">${esc(errText(e))}</span>`; }
-    };
-    q.oninput = () => { clearTimeout(timer); timer = setTimeout(run, 250); };
-    this.$("iconRes").onclick = (e) => {
-      const b = e.target.closest("[data-icon]");
-      const lay = this.layer;
-      if (!b || !lay || lay.type !== "icon") return;
-      this.mutate(`pick:${lay.id}:icon`, () => { lay.icon = "mdi:" + b.dataset.icon; }, { immediate: true });
-      this.shadowRoot.querySelector('#layerProps [data-k="icon"]').value = lay.icon;
-      this.requestRender(true);
-    };
-    this._updateLayerFeedback();
-  }
-  _renderImageProps(l) {
-    const num = (k, label, min, max, step = 1) => `<label>${label}<input type="number" data-scope="layer" data-k="${k}" min="${min}" max="${max}" step="${step}" value="${l[k]}"></label>`;
-    const sizeRow = {
-      scale: num("scale", "Scale (x)", 0.05, 16, 0.05),
-      width: num("w", "Width (px)", 1, 1024) + `<span class="hint">height follows</span>`,
-      height: num("h", "Height (px)", 1, 1024) + `<span class="hint">width follows</span>`,
-      exact: num("w", "Width (px)", 1, 1024) + num("h", "Height (px)", 1, 1024),
-    }[l.fit || "scale"];
-    const options = (cur) => `<option value="">Choose a file…</option>` + this.images.map((i) => `<option value="${esc(i.id)}">${esc(i.id)} (${i.w}x${i.h})</option>`).join("");
-    this.$("layerProps").innerHTML = `<h4>Image layer</h4>
-      <label class="hint">Name<input type="text" data-scope="layer" data-k="name" value="${esc(l.name)}" style="width:100%"></label>
-      <label class="hint">File (relative to the images folder; template allowed)<input type="text" data-scope="layer" data-k="path" value="${esc(l.path)}" style="width:100%" placeholder="weather/{{ states('weather.home') }}.png"></label>
-      <select data-pick="path">${options()}</select>
-      <label class="hint" title="Used when the template fails or the file does not exist">Fallback file<input type="text" data-scope="layer" data-k="fallback" value="${esc(l.fallback)}" style="width:100%" placeholder="weather/unknown.png"></label>
-      <select data-pick="fallback">${options()}</select>
-      <div id="tplout" class="hint"></div>
-      <div class="row">${num("x", "X", -2048, 2048)}${num("y", "Y", -2048, 2048)}${num("tolerance", "Tolerance", 0, 255)}</div>
-      <h4>Size</h4>
-      <div class="row">
-        <label title="Exact size can stretch the image; the other modes keep its proportions">Fit<select data-scope="layer" data-k="fit">${[["scale", "Scale factor"], ["width", "Width (ratio kept)"], ["height", "Height (ratio kept)"], ["exact", "Exact size"]].map(([v, n]) => `<option value="${v}" ${(l.fit || "scale") === v ? "selected" : ""}>${n}</option>`).join("")}</select></label>
-        <label title="Crisp copies pixels (best for pixel art, uneven at non-integer sizes). Smooth blends colours (best for shrinking logos and photos).">Resize<select data-scope="layer" data-k="resize">${[["crisp", "Crisp (sharp pixels)"], ["smooth", "Smooth (blend)"]].map(([v, n]) => `<option value="${v}" ${(l.resize || "crisp") === v ? "selected" : ""}>${n}</option>`).join("")}</select></label>
-      </div>
-      <div class="row" style="align-items:flex-end">${sizeRow}</div>
-      <div id="imgsize" class="hint"></div>
-      <h4>Colours</h4>
-      <div class="hint">Each colour of the image can be replaced. Pixels within the tolerance of a colour follow it.</div>
-      <div id="recolor" style="display:flex;flex-direction:column;gap:5px"></div>
-      <div class="row"><button data-act="toggleRoles">${this._showRoles ? "Hide" : "Show"} weather roles</button>
-        <input type="color" id="addSrcColor" value="#ff0000" title="Source colour"><button data-act="addSrc">Add source colour</button></div>`;
-    this._palette = this.palettes.get(this.resolved[l.id] ?? l.path) || [];
-    this._renderRecolor();
-    this._updateLayerFeedback();
-  }
-  _renderRecolor() {
-    const box = this.$("recolor");
-    const l = this.layer;
-    if (!box || !l || l.type !== "image") return;
-    const roleName = (hex) => Object.entries(this.roles).find(([, h]) => h === hex)?.[0];
-    const keys = new Set([...(this._palette || []), ...Object.keys(l.recolor || {})]);
-    if (this._showRoles) Object.values(this.roles).forEach((h) => keys.add(h));
-    box.innerHTML = [...keys].map((src) => {
-      const tgt = (l.recolor || {})[src] || src;
-      const role = roleName(src);
-      return `<div class="rc"><span class="sw" style="display:inline-block;background:${src}" title="${src}"></span>
-        <span class="nm2">${role ? esc(role) + " " : ""}<span class="hint">${src}</span></span>
-        <span>&rarr;</span><input type="color" data-src="${src}" value="${tgt}">
-        <button data-act="resetSrc" data-src="${src}" title="Back to the original colour">&#8634;</button></div>`;
-    }).join("") || `<div class="hint">No colours to list: the file is missing, or it is a photo with too many colours (Add source colour still works).</div>`;
-  }
-  _bindProps() {
-    const props = this.$("props");
-    props.addEventListener("input", (e) => {
-      const t = e.target;
-      if (t.dataset?.src) {
-        const l = this.layer;
-        if (!l || l.type !== "image") return;
-        this.mutate(`recolor:${l.id}:${t.dataset.src}`, () => {
-          l.recolor = l.recolor || {};
-          if (t.value.toLowerCase() === t.dataset.src) delete l.recolor[t.dataset.src];
-          else l.recolor[t.dataset.src] = t.value.toLowerCase();
-        });
-        return;
-      }
-      if (t.dataset?.pick) {
-        const l = this.layer;
-        if (!l || !t.value) return;
-        const k = t.dataset.pick;
-        const pic = this.images.find((i) => i.id === t.value);
-        this.mutate(`pick:${l.id}:${k}`, () => {
-          l[k] = t.value;
-          // a picture bigger than the display (a photo): fit it inside instead of showing its top-left corner at full size
-          if (k === "path" && l.type === "image" && pic && l.fit === "scale" && l.scale === 1 && (pic.w > this.w || pic.h > this.h)) {
-            if (pic.w / pic.h > this.w / this.h) { l.fit = "width"; l.w = this.w; } else { l.fit = "height"; l.h = this.h; }
-            l.resize = "smooth";
-          }
-        }, { immediate: true });
-        const inp = this.shadowRoot.querySelector(`#layerProps [data-k="${k}"]`);
-        if (inp) inp.value = t.value;
-        t.value = "";
-        if (k === "path" && l.type === "image") this._renderImageProps(l);
-        return;
-      }
-      const scope = t.dataset?.scope;
-      if (!scope) return;
-      if (scope === "group") {
-        const g = this._spanAt(this.frameIdx)?.g;
-        if (!g || Number.isNaN(t.valueAsNumber)) return;
-        this.mutate(`group:${g.first}:times`, () => { g.times = clamp(Math.round(t.valueAsNumber), MIN_REPEAT, MAX_REPEAT); });
-        this._renderFrames();
-        return;
-      }
-      const obj = scope === "frame" ? this.frame : this.layer;
-      if (!obj) return;
-      let k = t.dataset.k;
-      let v = t.type === "checkbox" ? t.checked : t.type === "number" ? t.valueAsNumber : t.value;
-      if (t.type === "number" && Number.isNaN(v)) return;
-      if (k === "duration_s") { k = "duration_ms"; v = Math.max(40, Math.round(v * 1000)); }
-      this.mutate(`${scope}:${obj.id}:${k}`, () => { obj[k] = v; });
-      if (k === "name" || k === "duration_ms") { this._renderFrames(); this.renderLayers(); }
-      if (obj.type === "image" && k === "fit") {
-        const b = this.boxes[obj.id];
-        if (b && v !== "scale") this.mutate(`${scope}:${obj.id}:size`, () => { obj.w = Math.max(1, Math.min(1024, b[2])); obj.h = Math.max(1, Math.min(1024, b[3])); });
-        this._renderImageProps(obj);
-      }
-      if (k === "background" || k === "font" || k === "path" || k === "icon" || k === "fallback" || k === "fit" || k === "resize") this.requestRender(true);
+  /** Replace colour `source` of the selected image by `colour`; the same colour means no replacement. */
+  recolor(source, colour) {
+    const l = this.layer, to = colour.toLowerCase();
+    if (to === source && !(l.recolor && source in l.recolor)) return;
+    this.mutate(`recolor:${l.id}:${source}`, () => {
+      l.recolor ||= {};
+      if (to === source) delete l.recolor[source];
+      else l.recolor[source] = to;
     });
-    props.addEventListener("click", (e) => {
-      const b = e.target.closest("button");
-      if (!b) return;
-      if (b.dataset.snip) return this._insertText(b.dataset.snip);
-      const row = e.target.closest(".layer");
-      if (row) return this._layerAction(row.dataset.id, b.dataset.act, true) ;
-      switch (b.dataset.act) {
-        case "allDur": this.mutate("alldur", () => this.playlist.frames.forEach((f) => (f.duration_ms = this.frame.duration_ms))); this._renderFrames(); break;
-        case "group": this._makeGroup(Number(this.$("grpFrom").value) - 1, Number(this.$("grpTo").value) - 1, Number(this.$("grpTimes").value)); break;
-        case "ungroup": { const g = this._spanAt(this.frameIdx)?.g; if (g) this._ungroup(g); break; }
-        case "clearLayer": this._clearLayer(); break;
-        case "toggleRoles": this._showRoles = !this._showRoles; this.renderLayerProps(); break;
-        case "resetSrc": { const l = this.layer; if (l?.recolor && b.dataset.src in l.recolor) { this.mutate(`recolor:${l.id}:${b.dataset.src}`, () => { delete l.recolor[b.dataset.src]; }); this._renderRecolor(); } break; }
-        case "addSrc": { const l = this.layer; const v = this.$("addSrcColor").value.toLowerCase(); if (l?.type === "image") { this._palette = [...new Set([...(this._palette || []), v])]; this._renderRecolor(); } break; }
-        case "tagColor": this._tagSelection(this.$("tagColor").value); break;
-        case "insEnt": { const v = this.$("entPick").value.trim(); if (v) this._insertText(`{{ states('${v}') }}`); break; }
-      }
-    });
-    props.addEventListener("click", (e) => {
-      const row = e.target.closest(".layer");
-      if (row && !e.target.closest("button")) { this.layerId = row.dataset.id; this.renderLayers(); this.renderLayerProps(); this.paint(); }
-    });
+    this.render();
   }
-  /** Wrap the selected text of the text box in a colour tag (no selection: insert an empty pair and sit inside it). */
-  _tagSelection(colour) {
-    const ta = this.$("txt");
-    const l = this.layer;
-    if (!ta || !l) return;
-    const a = ta.selectionStart ?? ta.value.length, b = ta.selectionEnd ?? a;
-    const open = `[c=${colour}]`, close = "[/c]";
-    ta.value = ta.value.slice(0, a) + open + ta.value.slice(a, b) + close + ta.value.slice(b);
-    ta.focus();
-    ta.selectionStart = a + open.length;
-    ta.selectionEnd = b + open.length;
-    this.mutate(`layer:${l.id}:text`, () => { l.text = ta.value; });
+  addSourceColour(colour) {
+    const id = this.layer.id;
+    this.extraColours.set(id, new Set([...(this.extraColours.get(id) || []), colour.toLowerCase()]));
+    this.render();
   }
-  _insertText(s) {
-    const ta = this.$("txt");
-    const l = this.layer;
-    if (!ta || !l) return;
-    const a = ta.selectionStart ?? ta.value.length, b = ta.selectionEnd ?? a;
-    ta.value = ta.value.slice(0, a) + s + ta.value.slice(b);
-    ta.focus(); ta.selectionStart = ta.selectionEnd = a + s.length;
-    this.mutate(`layer:${l.id}:text`, () => { l.text = ta.value; });
+  toggleRoles() {
+    this.showRoles = !this.showRoles;
+    this.render();
   }
 
   /* --------------------------------------------------------------- layers */
   _addLayer(type, silent = false) {
     if (!silent) this.pushUndo();
-    const l = type === "icon"
-      ? { id: uid(), type, name: "Icon", visible: true, icon: "mdi:weather-sunny", fallback: "mdi:help-circle-outline", size: 16, color: "#ffffff", x: 0, y: 0, antialias: true }
-      : type === "image"
-      ? { id: uid(), type, name: "Image", visible: true, path: "weather/sunny.png", fallback: "", x: 0, y: 0, fit: "scale", scale: 1, w: 32, h: 32, resize: "crisp", tolerance: 40, recolor: {} }
-      : type === "pixels"
-      ? (() => { const c = document.createElement("canvas"); c.width = this.w; c.height = this.h; return { id: uid(), type, name: "Pixels", visible: true, png: c.toDataURL("image/png") }; })()
-      : { id: uid(), type, name: "Text", visible: true, text: "Hello", font: "", size: 12, color: "#ffffff", x: 0, y: 0, w: this.w, h: 0, align: "left", valign: "top", antialias: false, wrap: true, line_spacing: 0, fallback: "--" };
+    const l = this._newLayer(type);
     this.frame.layers.push(l);
     this.layerId = l.id;
     if (type === "pixels") { const c = document.createElement("canvas"); c.width = this.w; c.height = this.h; this.pix.set(l.id, c); c.getContext("2d", { willReadFrequently: true }); }
     this.setDirty(true);
-    this.renderLayers(); this.renderLayerProps(); this.requestRender(true);
+    this.render(); this.requestRender(true);
     return l;
   }
-  _layerAction(id, act, fromRow) {
+  layerAction(id, act) {
     const layers = this.frame.layers;
     const i = layers.findIndex((l) => l.id === id);
     if (i < 0) return;
@@ -880,9 +591,9 @@ export class LedPlaylistPanel extends HTMLElement {
       this.ensurePixelCanvases(this.frame);
     } else return;
     this.setDirty(true);
-    this.renderLayers(); this.renderLayerProps(); this.requestRender(true);
+    this.render(); this.requestRender(true);
   }
-  _clearLayer() {
+  clearLayer() {
     const l = this.activePixelLayer(false);
     if (!l) return;
     this.pushUndo();
@@ -910,9 +621,8 @@ export class LedPlaylistPanel extends HTMLElement {
       this.boxes = res.boxes; this.errors = res.errors; this.resolved = res.resolved;
       this.comp.getContext("2d").drawImage(await loadImage(res.png), 0, 0);
       this.renders.set(frame.id, { ...res, boxes: structuredClone(res.boxes), stamp });
-      this._showThumb(frame);
+      this.render();
       this.paint();
-      this._updateLayerFeedback();
     } catch (e) {
       this.status("Preview failed: " + errText(e), "err");
     }
@@ -943,9 +653,6 @@ export class LedPlaylistPanel extends HTMLElement {
     if (this.tool === "move") for (const [id, b] of Object.entries(this.boxes)) if (!l || id !== l.id) drawBox(b, false);
   }
 
-  syncXY(l) {
-    for (const k of ["x", "y"]) { const i = this.shadowRoot.querySelector(`#layerProps [data-k="${k}"]`); if (i) i.value = l[k]; }
-  }
   /* --------------------------------------------------------- save / publish */
   /** Resolves to true when the playlist is stored. */
   async save() {
@@ -991,5 +698,4 @@ export class LedPlaylistPanel extends HTMLElement {
     } catch (e) { this.status("Publish failed: " + errText(e), "err"); }
     this.$("publish").disabled = false;
   }
-
 }

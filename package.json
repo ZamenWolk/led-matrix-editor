@@ -4,11 +4,15 @@
   "type": "module",
   "description": "Development tooling for the LED Playlist frontend (nothing here is needed to run the integration).",
   "scripts": {
-    "lint": "eslint custom_components/led_playlist/frontend"
+    "lint": "eslint custom_components/led_playlist/frontend",
+    "vendor": "esbuild tools/lit-entry.js --bundle --format=esm --minify --legal-comments=inline --outfile=custom_components/led_playlist/frontend/vendor/lit.js",
+    "test:js": "node --test tests/js/*.test.js"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
+    "esbuild": "0.28.2",
     "eslint": "^10.17.0",
-    "globals": "^17.15.1"
+    "globals": "^17.15.1",
+    "lit-html": "3.3.3"
   }
 }
