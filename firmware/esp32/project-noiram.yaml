@@ -245,7 +245,8 @@ sensor:
         - throttle: 10min
 
 image:
-  - file: hub75/loading.png   # 128x64, black and white, compiled into the firmware
+  - platform: file
+    file: hub75/loading.png   # 128x64, black and white, compiled into the firmware
     id: loading_image
     type: BINARY
 
@@ -290,6 +291,7 @@ binary_sensor:
     id: copy_up
     filters:
       - autorepeat:
+          delay: 200ms   # first "on" as short as the others (default 1s)
           time_off: 800ms
           time_on: 200ms
     internal: true
@@ -327,6 +329,7 @@ binary_sensor:
     id: copy_down
     filters:
       - autorepeat:
+          delay: 200ms   # first "on" as short as the others (default 1s)
           time_off: 800ms
           time_on: 200ms
     internal: true
