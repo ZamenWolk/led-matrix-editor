@@ -63,6 +63,7 @@ esphome:
   friendly_name: ${friendly_name}
   includes:
     - hub75/hub75_playlist.h
+    - <driver/usb_serial_jtag.h>   # for the "USB host" sensor
   on_boot:
     priority: -100   # after the components are set up
     then:
@@ -80,6 +81,8 @@ esp32:
     type: esp-idf
     advanced:
       flash_chip: generic
+      include_builtin_idf_components:
+        - esp_driver_usb_serial_jtag
     sdkconfig_options:
       # Push general allocations > 1 KB into PSRAM
       CONFIG_SPIRAM_USE_MALLOC: "y"
@@ -374,6 +377,16 @@ binary_sensor:
           time_on: 200ms
     internal: true
     on_state: *hold_led
+  # On while a computer talks over the USB port, off on a plain power supply.
+  # Nothing acts on it yet.
+  - platform: template
+    id: usb_host
+    name: "USB host"
+    device_class: connectivity
+    entity_category: diagnostic
+    filters:
+      - delayed_on_off: 2s
+    lambda: return usb_serial_jtag_is_connected();
 
 sensor:
   - platform: rotary_encoder
