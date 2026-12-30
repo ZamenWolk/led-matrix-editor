@@ -85,7 +85,6 @@ is limited by writing flash.
 
 - A transfer that stops halfway, after the old playlist was dropped to make room, leaves the loading screen up.
   Reload the saved playlist after a timeout.
-- `verify_ssl: false` on both the MQTT and HTTP connections of `project-noiram.yaml`: turn verification on.
 - The `force_update` script reinstalls even when the version is unchanged.
 - If internal RAM gets short: `CONFIG_ESP_WIFI_IRAM_OPT` and `CONFIG_ESP_WIFI_RX_IRAM_OPT` set to `"n"` free up to
   about 19 KB, at the cost of Wi-Fi throughput.
