@@ -191,7 +191,7 @@ script:
     then:
       - wait_until:
           condition:
-            wifi.connected:
+            lambda: return network::is_connected();   # Wi-Fi or modem
       - delay: 15s
       - mqtt.enable:
       - wait_until:
