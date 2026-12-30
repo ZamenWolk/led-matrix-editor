@@ -2,6 +2,8 @@
 # Definition: definitions/boards/generic-esp32/manifest.yaml
 # This repository is public: hosts and credentials live in ESPHome's secrets.yaml.
 
+# ---- Settings you may want to change ---------------------------------------
+
 substitutions:
   friendly_name: project-noiram
   ota_auth: !secret project_noiram__ota_auth
@@ -10,15 +12,7 @@ substitutions:
   brightness_levels: "10"
   encoder_step: "1"
 
-globals:
-  - id: screen_on
-    type: bool
-    restore_value: true
-    initial_value: "true"
-  - id: brightness_level
-    type: int
-    restore_value: true
-    initial_value: "${encoder_step}"
+# ---- Board -----------------------------------------------------------------
 
 esphome:
   name: project-noiram
@@ -35,20 +29,6 @@ esphome:
     - priority: 800
       then:
         - lambda: 'App.set_loop_interval(5);'
-
-wifi:
-  ssid: !secret wifi_ssid
-  password: !secret wifi_password
-  use_psram: true
-  on_connect:
-    then:
-      - delay: 15s
-      - mqtt.enable:
-
-time:
-  - platform: sntp
-    timezone: Europe/Paris
-    update_interval: 2h
 
 esp32:
   variant: ESP32S3
@@ -73,9 +53,16 @@ esp32:
 psram:
   mode: quad            # "octal" if your module is an R8 variant (e.g. N16R8)
 
+# ---- Logs and diagnostics --------------------------------------------------
+
 logger:
   level: DEBUG          # ceiling, compiled in
   initial_level: DEBUG   # what you get after each boot
+
+debug:
+  update_interval: 1min
+
+# ---- Network ---------------------------------------------------------------
 
 network:
 
@@ -84,6 +71,20 @@ network:
 #   apn: simbase
 #   rx_pin: GPIO16
 #   tx_pin: GPIO17
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  use_psram: true
+  on_connect:
+    then:
+      - delay: 15s
+      - mqtt.enable:
+
+time:
+  - platform: sntp
+    timezone: Europe/Paris
+    update_interval: 2h
 
 mqtt:
   enable_on_boot: false
@@ -122,11 +123,7 @@ mqtt:
   idf_send_async: true
   verify_ssl: false
 
-interval:
-  - interval: 10ms
-    then:
-      - lambda: |-
-          if (hub75_playlist::tick()) id(display_hub75_1).update();
+# ---- Firmware updates ------------------------------------------------------
 
 http_request:
   timeout: 30s
@@ -144,111 +141,7 @@ update:
     device_class: firmware
     update_interval: 24h    # each check is a TLS handshake over 4G; MQTT can trigger one anytime
 
-text_sensor:
-  - platform: template
-    id: playlist_version
-    name: "Playlist version"
-    icon: mdi:playlist-play
-    entity_category: diagnostic
-    update_interval: never
-    lambda: |-
-      char buf[9];
-      snprintf(buf, sizeof(buf), "%08X", (unsigned) hub75_playlist::active.version);
-      return std::string(buf);
-  - platform: version
-    name: "Version"
-  # - platform: modem
-  #   network_type:
-  #     name: Network Type
-  #     filters:
-  #     - throttle: 10min
-
-select:
-  - platform: logger
-    name: Log level
-
-debug:
-  update_interval: 1min
-
-light:
-  - platform: esp32_rmt_led_strip
-    name: "Status NeoPixel"
-    id: neopixel
-    pin: GPIO4
-    num_leds: 1
-    chipset: WS2812
-    channel_colors: GRB
-    restore_mode: ALWAYS_OFF
-    effects:
-      - pulse:
-          max_brightness: 25%
-
-sensor:
-  - platform: internal_temperature
-    name: Internal Temperature
-    update_interval: 10min
-    expire_after: 2h
-  # - platform: modem
-  #   ber:
-  #     name: Ber
-  #     filters:
-  #     - throttle: 10min
-  #   rssi:
-  #     name: Rssi
-  #     filters:
-  #     - throttle: 10min
-  - platform: uptime
-    name: Uptime
-    id: sensor_uptime_1
-    update_interval: 600s
-    expire_after: 2h
-  - platform: rotary_encoder
-    id: encoder
-    pin_a: { number: GPIO9, mode: INPUT_PULLUP }
-    pin_b: { number: GPIO10, mode: INPUT_PULLUP }
-    on_clockwise:
-      - script.execute:
-          id: change_brightness
-          delta: ${encoder_step}
-    on_anticlockwise:
-      - script.execute:
-          id: change_brightness
-          delta: -${encoder_step}
-  - platform: debug
-    free:
-      name: Heap Free
-      filters:
-        - throttle: 10min
-    block:
-      name: "Heap Max Block"
-      filters:
-        - throttle: 10min
-    min_free:
-      name: "Heap Min Free"
-      filters:
-        - throttle: 10min
-    fragmentation:
-      name: "Heap Fragmentation"
-      filters:
-        - throttle: 10min
-    loop_time:
-      name: "Loop Time"
-      filters:
-        - throttle: 10min
-    psram:
-      name: "Free PSRAM"
-      filters:
-        - throttle: 10min
-    cpu_frequency:
-      name: "CPU Frequency"
-      filters:
-        - throttle: 10min
-
-image:
-  - platform: file
-    file: hub75/loading.png   # 128x64, black and white, compiled into the firmware
-    id: loading_image
-    type: BINARY
+# ---- Outputs: the panel and the status LED ---------------------------------
 
 display:
   - platform: hub75
@@ -264,6 +157,27 @@ display:
         hub75_playlist::draw(it);
     brightness: 0   # apply_brightness sets the real value in on_boot
     double_buffer: true
+
+image:
+  - platform: file
+    file: hub75/loading.png   # 128x64, black and white, compiled into the firmware
+    id: loading_image
+    type: BINARY
+
+light:
+  - platform: esp32_rmt_led_strip
+    name: "Status NeoPixel"
+    id: neopixel
+    pin: GPIO4
+    num_leds: 1
+    chipset: WS2812
+    channel_colors: GRB
+    restore_mode: ALWAYS_OFF
+    effects:
+      - pulse:
+          max_brightness: 25%
+
+# ---- Inputs: buttons, knob and measurements --------------------------------
 
 binary_sensor:
   - platform: gpio
@@ -344,6 +258,92 @@ binary_sensor:
       - lambda: id(screen_on) = !id(screen_on);
       - script.execute: apply_brightness
 
+sensor:
+  - platform: internal_temperature
+    name: Internal Temperature
+    update_interval: 10min
+    expire_after: 2h
+  # - platform: modem
+  #   ber:
+  #     name: Ber
+  #     filters:
+  #     - throttle: 10min
+  #   rssi:
+  #     name: Rssi
+  #     filters:
+  #     - throttle: 10min
+  - platform: uptime
+    name: Uptime
+    id: sensor_uptime_1
+    update_interval: 600s
+    expire_after: 2h
+  - platform: rotary_encoder
+    id: encoder
+    pin_a: { number: GPIO9, mode: INPUT_PULLUP }
+    pin_b: { number: GPIO10, mode: INPUT_PULLUP }
+    on_clockwise:
+      - script.execute:
+          id: change_brightness
+          delta: ${encoder_step}
+    on_anticlockwise:
+      - script.execute:
+          id: change_brightness
+          delta: -${encoder_step}
+  - platform: debug
+    free:
+      name: Heap Free
+      filters:
+        - throttle: 10min
+    block:
+      name: "Heap Max Block"
+      filters:
+        - throttle: 10min
+    min_free:
+      name: "Heap Min Free"
+      filters:
+        - throttle: 10min
+    fragmentation:
+      name: "Heap Fragmentation"
+      filters:
+        - throttle: 10min
+    loop_time:
+      name: "Loop Time"
+      filters:
+        - throttle: 10min
+    psram:
+      name: "Free PSRAM"
+      filters:
+        - throttle: 10min
+    cpu_frequency:
+      name: "CPU Frequency"
+      filters:
+        - throttle: 10min
+
+# ---- Other entities shown in Home Assistant --------------------------------
+
+text_sensor:
+  - platform: template
+    id: playlist_version
+    name: "Playlist version"
+    icon: mdi:playlist-play
+    entity_category: diagnostic
+    update_interval: never
+    lambda: |-
+      char buf[9];
+      snprintf(buf, sizeof(buf), "%08X", (unsigned) hub75_playlist::active.version);
+      return std::string(buf);
+  - platform: version
+    name: "Version"
+  # - platform: modem
+  #   network_type:
+  #     name: Network Type
+  #     filters:
+  #     - throttle: 10min
+
+select:
+  - platform: logger
+    name: Log level
+
 button:
   - platform: template
     name: Check update
@@ -360,6 +360,18 @@ button:
   - platform: shutdown
     id: esp_shutdown
     internal: true
+
+# ---- Behaviour -------------------------------------------------------------
+
+globals:
+  - id: screen_on
+    type: bool
+    restore_value: true
+    initial_value: "true"
+  - id: brightness_level
+    type: int
+    restore_value: true
+    initial_value: "${encoder_step}"
 
 script:
   - id: force_update
@@ -410,3 +422,9 @@ script:
             const int level = std::min(${brightness_levels}, id(brightness_level));
             const int curve = lroundf(${max_brightness} * powf(level / (float) ${brightness_levels}, 2.2f));
             return std::min(${max_brightness}, std::max(level, curve));
+
+interval:
+  - interval: 10ms
+    then:
+      - lambda: |-
+          if (hub75_playlist::tick()) id(display_hub75_1).update();
