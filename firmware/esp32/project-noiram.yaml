@@ -177,6 +177,74 @@ light:
       - pulse:
           max_brightness: 25%
 
+# ---- Shared state, scripts and timers --------------------------------------
+
+globals:
+  - id: screen_on
+    type: bool
+    restore_value: true
+    initial_value: "true"
+  - id: brightness_level
+    type: int
+    restore_value: true
+    initial_value: "${encoder_step}"
+
+script:
+  - id: force_update
+    mode: single
+    then:
+      - update.check: update_http_request_1
+      - wait_until:
+          condition:
+            update.is_available: update_http_request_1
+          timeout: 15s
+      - update.perform:
+          id: update_http_request_1
+          force_update: true
+  - id: shutdown_script
+    mode: single
+    then:
+      - hub75.set_brightness:
+          brightness: 0
+      - delay: 1s
+      # - modem.disable:
+      - delay: 2s
+      - button.press: esp_shutdown
+  - id: apply_brightness
+    then:
+      - hub75.set_brightness:
+          brightness: !lambda |-
+            if (!id(screen_on)) return 0;
+            const int level = std::min(${brightness_levels}, id(brightness_level));
+            const int curve = lroundf(${max_brightness} * powf(level / (float) ${brightness_levels}, 2.2f));
+            return std::min(${max_brightness}, std::max(level, curve));
+  # Knob and up/down buttons. Going below the lowest level turns the screen off
+  # (the level is kept for the encoder button); going up while off turns it on
+  # at the lowest level; going down while off does nothing.
+  - id: change_brightness
+    parameters:
+      delta: int
+    then:
+      - lambda: |-
+          if (id(screen_on)) {
+            const int next = id(brightness_level) + delta;
+            if (next <= 0) {
+              id(screen_on) = false;
+            } else {
+              id(brightness_level) = std::min(${brightness_levels}, next);
+            }
+          } else if (delta > 0) {
+            id(screen_on) = true;
+            id(brightness_level) = ${encoder_step};
+          }
+      - script.execute: apply_brightness
+
+interval:
+  - interval: 10ms
+    then:
+      - lambda: |-
+          if (hub75_playlist::tick()) id(display_hub75_1).update();
+
 # ---- Inputs: buttons, knob and measurements --------------------------------
 
 binary_sensor:
@@ -360,71 +428,3 @@ button:
   - platform: shutdown
     id: esp_shutdown
     internal: true
-
-# ---- Behaviour -------------------------------------------------------------
-
-globals:
-  - id: screen_on
-    type: bool
-    restore_value: true
-    initial_value: "true"
-  - id: brightness_level
-    type: int
-    restore_value: true
-    initial_value: "${encoder_step}"
-
-script:
-  - id: force_update
-    mode: single
-    then:
-      - update.check: update_http_request_1
-      - wait_until:
-          condition:
-            update.is_available: update_http_request_1
-          timeout: 15s
-      - update.perform:
-          id: update_http_request_1
-          force_update: true
-  - id: shutdown_script
-    mode: single
-    then:
-      - hub75.set_brightness:
-          brightness: 0
-      - delay: 1s
-      # - modem.disable:
-      - delay: 2s
-      - button.press: esp_shutdown
-  # Knob and up/down buttons. Going below the lowest level turns the screen off
-  # (the level is kept for the encoder button); going up while off turns it on
-  # at the lowest level; going down while off does nothing.
-  - id: change_brightness
-    parameters:
-      delta: int
-    then:
-      - lambda: |-
-          if (id(screen_on)) {
-            const int next = id(brightness_level) + delta;
-            if (next <= 0) {
-              id(screen_on) = false;
-            } else {
-              id(brightness_level) = std::min(${brightness_levels}, next);
-            }
-          } else if (delta > 0) {
-            id(screen_on) = true;
-            id(brightness_level) = ${encoder_step};
-          }
-      - script.execute: apply_brightness
-  - id: apply_brightness
-    then:
-      - hub75.set_brightness:
-          brightness: !lambda |-
-            if (!id(screen_on)) return 0;
-            const int level = std::min(${brightness_levels}, id(brightness_level));
-            const int curve = lroundf(${max_brightness} * powf(level / (float) ${brightness_levels}, 2.2f));
-            return std::min(${max_brightness}, std::max(level, curve));
-
-interval:
-  - interval: 10ms
-    then:
-      - lambda: |-
-          if (hub75_playlist::tick()) id(display_hub75_1).update();
