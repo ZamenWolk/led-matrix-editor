@@ -1,0 +1,401 @@
+# Board: Generic ESP32 Board (Generic)
+# Definition: definitions/boards/generic-esp32/manifest.yaml
+# This repository is public: hosts and credentials live in ESPHome's secrets.yaml.
+
+substitutions:
+  friendly_name: project-noiram
+  ota_auth: !secret project_noiram__ota_auth
+  ota_host: !secret project_noiram__ota_host
+  max_brightness: "40"   # placeholder, put your value here
+  brightness_levels: "10"
+  encoder_step: "1"
+
+globals:
+  - id: screen_on
+    type: bool
+    restore_value: true
+    initial_value: "true"
+  - id: brightness_level
+    type: int
+    restore_value: true
+    initial_value: "${encoder_step}"
+
+esphome:
+  name: project-noiram
+  friendly_name: ${friendly_name}
+  includes:
+    - hub75/hub75_playlist.h
+  on_boot:
+    - priority: -100
+      then:
+        - lambda: 'hub75_playlist::load_saved();'
+        - script.execute: apply_brightness
+        - component.update: display_hub75_1
+        - component.update: playlist_version
+    - priority: 800
+      then:
+        - lambda: 'App.set_loop_interval(5);'
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  use_psram: true
+  on_connect:
+    then:
+      - delay: 15s
+      - mqtt.enable:
+
+time:
+  - platform: sntp
+    timezone: Europe/Paris
+    update_interval: 2h
+
+esp32:
+  variant: ESP32S3
+  framework:
+    type: esp-idf
+    advanced:
+      flash_chip: generic
+    sdkconfig_options:
+      # Push general allocations > 1 KB into PSRAM
+      CONFIG_SPIRAM_USE_MALLOC: "y"
+      CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL: "2048"
+      CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP: "y"
+      # Force mbedTLS (TLS buffers & handshake) into PSRAM (~35 KB internal SRAM saved)
+      CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC: "y"
+      CONFIG_MBEDTLS_ASYMMETRIC_CONTENT_LEN: "y"
+      CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN: "16384"   # Must stay 16384 to receive 16 KB frames cleanly
+      CONFIG_MBEDTLS_SSL_OUT_CONTENT_LEN: "4096"   # Shrinks TX buffer from 16 KB -> 4 KB (saves 12 KB)
+  flash_size: 8MB
+  partitions: hub75/partitions.csv
+  watchdog_timeout: 60s
+
+psram:
+  mode: quad            # "octal" if your module is an R8 variant (e.g. N16R8)
+
+logger:
+  level: DEBUG          # ceiling, compiled in
+  initial_level: DEBUG   # what you get after each boot
+
+network:
+
+# modem:
+#   model: SIM7670
+#   apn: simbase
+#   rx_pin: GPIO16
+#   tx_pin: GPIO17
+
+mqtt:
+  enable_on_boot: false
+  broker: !secret project_noiram__mqtt_broker
+  port: 8883
+  tls: true             # port 8883 alone does not switch TLS on
+  # skip_cert_cn_check: true   # only if TLS fails on the certificate name check
+  username: !secret project_noiram__mqtt_user
+  password: !secret project_noiram__mqtt_pass
+  keepalive: 120s
+  topic_prefix: matrice-led
+  max_payload_size: 20kB
+  log_topic:
+    level: NONE
+    topic: matrice-led/logs
+  on_connect:
+    then:
+      # Report the playlist on the sensor's own topic (hex), which is what
+      # the AppDaemon app reads.
+      - component.update: playlist_version
+  on_message:
+    - topic: matrice-led/update
+      then:
+        - script.execute: force_update
+    - topic: matrice-led/image
+      qos: 1
+      then:
+        - if:
+            condition:
+              lambda: return hub75_playlist::on_frame(x);
+            then:
+              - component.update: display_hub75_1
+              - component.update: playlist_version
+              - lambda: hub75_playlist::save_active();
+  clean_session: true
+  idf_send_async: true
+  verify_ssl: false
+
+interval:
+  - interval: 10ms
+    then:
+      - lambda: |-
+          if (hub75_playlist::tick()) id(display_hub75_1).update();
+
+http_request:
+  timeout: 30s
+  verify_ssl: false
+
+ota:
+  - platform: http_request
+    id: ota_http_request_1
+
+update:
+  - platform: http_request
+    name: Managed Updates via HTTP Request
+    id: update_http_request_1
+    source: https://${ota_auth}@${ota_host}/fw/${friendly_name}/manifest.json
+    device_class: firmware
+    update_interval: 24h    # each check is a TLS handshake over 4G; MQTT can trigger one anytime
+
+text_sensor:
+  - platform: template
+    id: playlist_version
+    name: "Playlist version"
+    icon: mdi:playlist-play
+    entity_category: diagnostic
+    update_interval: never
+    lambda: |-
+      char buf[9];
+      snprintf(buf, sizeof(buf), "%08X", (unsigned) hub75_playlist::active.version);
+      return std::string(buf);
+  - platform: version
+    name: "Version"
+  # - platform: modem
+  #   network_type:
+  #     name: Network Type
+  #     filters:
+  #     - throttle: 10min
+
+select:
+  - platform: logger
+    name: Log level
+
+debug:
+  update_interval: 1min
+
+light:
+  - platform: esp32_rmt_led_strip
+    name: "Status NeoPixel"
+    id: neopixel
+    pin: GPIO4
+    num_leds: 1
+    chipset: WS2812
+    channel_colors: GRB
+    restore_mode: ALWAYS_OFF
+    effects:
+      - pulse:
+          max_brightness: 25%
+
+sensor:
+  - platform: internal_temperature
+    name: Internal Temperature
+    update_interval: 10min
+    expire_after: 2h
+  # - platform: modem
+  #   ber:
+  #     name: Ber
+  #     filters:
+  #     - throttle: 10min
+  #   rssi:
+  #     name: Rssi
+  #     filters:
+  #     - throttle: 10min
+  - platform: uptime
+    name: Uptime
+    id: sensor_uptime_1
+    update_interval: 600s
+    expire_after: 2h
+  - platform: rotary_encoder
+    id: encoder
+    pin_a: { number: GPIO9, mode: INPUT_PULLUP }
+    pin_b: { number: GPIO10, mode: INPUT_PULLUP }
+    on_clockwise:
+      - script.execute:
+          id: change_brightness
+          delta: ${encoder_step}
+    on_anticlockwise:
+      - script.execute:
+          id: change_brightness
+          delta: -${encoder_step}
+  - platform: debug
+    free:
+      name: Heap Free
+      filters:
+        - throttle: 10min
+    block:
+      name: "Heap Max Block"
+      filters:
+        - throttle: 10min
+    min_free:
+      name: "Heap Min Free"
+      filters:
+        - throttle: 10min
+    fragmentation:
+      name: "Heap Fragmentation"
+      filters:
+        - throttle: 10min
+    loop_time:
+      name: "Loop Time"
+      filters:
+        - throttle: 10min
+    psram:
+      name: "Free PSRAM"
+      filters:
+        - throttle: 10min
+    cpu_frequency:
+      name: "CPU Frequency"
+      filters:
+        - throttle: 10min
+
+display:
+  - platform: hub75
+    id: display_hub75_1
+    board: adafruit-matrix-portal-s3   # check these preset pins match your wiring and avoid GPIO16/17
+    panel_width: 128
+    panel_height: 64
+    update_interval: never
+    lambda: |-
+      hub75_playlist::draw(it);
+    brightness: 0   # apply_brightness sets the real value in on_boot
+    double_buffer: true
+
+binary_sensor:
+  - platform: gpio
+    id: binary_sensor_gpio_up
+    pin:
+      number: GPIO6
+      mode:
+        input: true
+        pullup: true
+      inverted: true
+    on_click:
+      - max_length: 1s
+        then:
+          - script.execute:
+              id: change_brightness
+              delta: ${encoder_step}
+      - &shutdown_hold
+        min_length: 5s
+        max_length: 10s
+        then:
+          - script.execute:
+              id: shutdown_script
+  - platform: copy
+    source_id: binary_sensor_gpio_up
+    id: copy_up
+    filters:
+      - autorepeat:
+          time_off: 800ms
+          time_on: 200ms
+    internal: true
+    on_state: &hold_led   # blink the status LED while the button is held
+      - if:
+          condition:
+            lambda: return x;
+          then:
+            - light.turn_on:
+                id: neopixel
+                color: blue
+                brightness: 20%
+                transition_length: 0ms
+          else:
+            - light.turn_off:
+                id: neopixel
+                transition_length: 0ms
+  - platform: gpio
+    id: binary_sensor_gpio_down
+    pin:
+      number: GPIO7
+      mode:
+        input: true
+        pullup: true
+      inverted: true
+    on_click:
+      - max_length: 1s
+        then:
+          - script.execute:
+              id: change_brightness
+              delta: -${encoder_step}
+      - *shutdown_hold
+  - platform: copy
+    source_id: binary_sensor_gpio_down
+    id: copy_down
+    filters:
+      - autorepeat:
+          time_off: 800ms
+          time_on: 200ms
+    internal: true
+    on_state: *hold_led
+  - platform: gpio
+    name: "Encoder button"
+    pin: { number: GPIO11, mode: INPUT_PULLUP, inverted: true }
+    filters:
+      - delayed_on: 10ms
+      - delayed_off: 10ms
+    on_press:
+      - lambda: id(screen_on) = !id(screen_on);
+      - script.execute: apply_brightness
+
+button:
+  - platform: template
+    name: Check update
+    id: button_template_1
+    on_press:
+      - then:
+          - update.check: update_http_request_1
+  - platform: template
+    name: Force update
+    id: button_template_2
+    on_press:
+      - then:
+          - script.execute: force_update
+  - platform: shutdown
+    id: esp_shutdown
+    internal: true
+
+script:
+  - id: force_update
+    mode: single
+    then:
+      - update.check: update_http_request_1
+      - wait_until:
+          condition:
+            update.is_available: update_http_request_1
+          timeout: 15s
+      - update.perform:
+          id: update_http_request_1
+          force_update: true
+  - id: shutdown_script
+    mode: single
+    then:
+      - hub75.set_brightness:
+          brightness: 0
+      - delay: 1s
+      # - modem.disable:
+      - delay: 2s
+      - button.press: esp_shutdown
+  # Knob and up/down buttons. Going below the lowest level turns the screen off
+  # (the level is kept for the encoder button); going up while off turns it on
+  # at the lowest level; going down while off does nothing.
+  - id: change_brightness
+    parameters:
+      delta: int
+    then:
+      - lambda: |-
+          if (id(screen_on)) {
+            const int next = id(brightness_level) + delta;
+            if (next <= 0) {
+              id(screen_on) = false;
+            } else {
+              id(brightness_level) = std::min(${brightness_levels}, next);
+            }
+          } else if (delta > 0) {
+            id(screen_on) = true;
+            id(brightness_level) = ${encoder_step};
+          }
+      - script.execute: apply_brightness
+  - id: apply_brightness
+    then:
+      - hub75.set_brightness:
+          brightness: !lambda |-
+            if (!id(screen_on)) return 0;
+            const int level = std::min(${brightness_levels}, id(brightness_level));
+            const int curve = lroundf(${max_brightness} * powf(level / (float) ${brightness_levels}, 2.2f));
+            return std::min(${max_brightness}, std::max(level, curve));
