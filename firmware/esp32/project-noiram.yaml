@@ -5,12 +5,53 @@
 # ---- Settings you may want to change ---------------------------------------
 
 substitutions:
+  link: wifi             # wifi or modem (or on the command line: esphome -s link modem ...)
   friendly_name: project-noiram
   max_brightness: "40"   # placeholder, put your value here
   brightness_levels: "10"
   encoder_step: "1"
   ota_auth: !secret project_noiram__ota_auth
   ota_host: !secret project_noiram__ota_host
+
+  # What differs between the two links; only the one named by `link` is built
+  # (see `packages`). Anything that names wifi.* or modem.* belongs here, and the
+  # shared parts reach it through a script such as link_off.
+  links:
+    wifi:
+      wifi:
+        ssid: !secret wifi_ssid
+        password: !secret wifi_password
+        use_psram: true
+      script:
+        - id: link_off
+          then:
+            - wifi.disable:
+    modem:
+      modem:
+        model: SIM7670
+        apn: simbase
+        rx_pin: GPIO16
+        tx_pin: GPIO17
+      sensor:
+        - platform: modem
+          ber:
+            name: Ber
+            filters:
+              - throttle: 10min
+          rssi:
+            name: Rssi
+            filters:
+              - throttle: 10min
+      text_sensor:
+        - platform: modem
+          network_type:
+            name: Network Type
+            filters:
+              - throttle: 10min
+      script:
+        - id: link_off
+          then:
+            - modem.disable:
 
 # ---- Board -----------------------------------------------------------------
 
@@ -66,16 +107,8 @@ debug:
 
 network:
 
-# modem:
-#   model: SIM7670
-#   apn: simbase
-#   rx_pin: GPIO16
-#   tx_pin: GPIO17
-
-wifi:
-  ssid: !secret wifi_ssid
-  password: !secret wifi_password
-  use_psram: true
+packages:
+  link: ${ links[link] }   # the wifi or modem part, see the top of the file
 
 time:
   - platform: sntp
@@ -248,7 +281,7 @@ script:
       - hub75.set_brightness:
           brightness: 0
       - delay: 1s
-      # - modem.disable:
+      - script.execute: link_off
       - delay: 2s
       - button.press: esp_shutdown
 
@@ -390,15 +423,6 @@ sensor:
       name: "CPU Frequency"
       filters:
         - throttle: 10min
-  # - platform: modem
-  #   ber:
-  #     name: Ber
-  #     filters:
-  #     - throttle: 10min
-  #   rssi:
-  #     name: Rssi
-  #     filters:
-  #     - throttle: 10min
 
 # ---- Other entities shown in Home Assistant --------------------------------
 
@@ -415,11 +439,6 @@ text_sensor:
       return std::string(buf);
   - platform: version
     name: "Version"
-  # - platform: modem
-  #   network_type:
-  #     name: Network Type
-  #     filters:
-  #     - throttle: 10min
 
 select:
   - platform: logger
