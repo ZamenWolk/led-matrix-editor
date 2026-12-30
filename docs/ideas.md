@@ -49,6 +49,24 @@ the existing RLE, without a new library, and combines with heatshrink. Average b
 - The ESP has to keep the decoded previous frame (16 KB) and draw from it.
 - One wrong frame spoils the following ones, up to the next complete frame.
 
+## Wire format for both
+
+The 20-byte header stays; only the `encoding` byte takes new values.
+
+| `encoding` | Payload |
+| --- | --- |
+| `0x00` | raw (today) |
+| `0x01` | RLE (today) |
+| `0x02` | heatshrink, window 9 bits, lookahead 8 bits |
+| `0x03` and up | further encodings, one code per heatshrink setting if another is ever added |
+| `0x80` + any of these | XOR with the previous frame, encoded that way |
+
+- One code per setting: the firmware only accepts what it was built and tested for. Picking the best of 8 settings per
+  frame saved just 4 to 8% on four GIFs, so start with one.
+- The XOR marker is not a bit of `flags`: current firmware does not check the spare ones and would draw the XOR data.
+  It does reject an unknown `encoding`.
+- The playlist version does not change: it is computed from the pixels.
+
 ## Delta OTA updates
 
 The ESP downloads only what changed in the firmware. Merged into ESPHome's dev branch
