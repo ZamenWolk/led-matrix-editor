@@ -2,7 +2,7 @@ import js from "@eslint/js";
 import globals from "globals";
 
 export default [
-  { ignores: ["**/vendor/**"] },
+  { ignores: ["**/vendor/**", ".venv-test/**", "dev/**", ".playwright-mcp/**"] },
   js.configs.recommended,
   {
     files: ["custom_components/led_playlist/frontend/**/*.js"],
