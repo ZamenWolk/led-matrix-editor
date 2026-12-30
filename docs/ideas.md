@@ -1,0 +1,68 @@
+# Ideas for later
+
+Things considered and left for now, with what is already known about them. Nothing here is a commitment.
+Figures are from December 2026.
+
+## Smaller playlists: heatshrink
+
+Frames are stored raw or run-length encoded (RLE). A third encoding would make them much smaller. Worth doing
+when a playlist no longer fits the 1 MB flash partition, or when 4G data starts to matter.
+
+Average bytes per 128x64 frame:
+
+| Content | RLE (today) | zlib | heatshrink 9/8 |
+| --- | --- | --- | --- |
+| Text and icon | 1,762 | 351 | 414 |
+| Photo (only 2 samples) | 6,551 | 2,587 | 3,169 |
+| Smooth gradient | 192 | 223 | 252 |
+| Random noise | 16,384 | 16,384 | 16,384 |
+
+- **heatshrink is preferred over zlib:** a 512-byte window instead of about 11 KB of state plus a 16 KB buffer, and
+  it can feed pixels straight to the panel. Its C library would have to be shipped with the firmware.
+- **Settings:** window 9 bits, lookahead 8 bits. The lookahead (longest match) matters most; the window has to be at
+  least 8 bits to reach the pixel row above. Recheck on real GIFs before fixing them.
+- **Speed, estimated, not measured on the board:** heatshrink 0.5 to 5 ms per frame (up to 9 ms for noise), zlib
+  (ROM decompressor) 1 to 8 ms. The shortest frame lasts 40 ms. Extrapolated from
+  [laride/heatshrink](https://components.espressif.com/components/laride/heatshrink).
+- **First step:** a temporary firmware log that times heatshrink, zlib and today's RLE drawing on real frames.
+- **To check:** that the `heatshrink2` package installs on Home Assistant.
+- Keep RLE and raw, and send whichever is smallest. Flash the ESP before Home Assistant sends the new encoding.
+- **Further out:** storing differences between frames would roughly double what fits for video-like GIFs.
+
+**Cheaper alternative:** the 8 MB flash has 960 KB unused after the `playlist` partition, so it can nearly double
+(needs one flash over USB).
+
+## Delta OTA updates
+
+The ESP downloads only what changed in the firmware. Merged into ESPHome's dev branch
+([esphome#23328](https://github.com/esphome/esphome/pull/23328)), not released yet. It saves 4G data; install time
+is limited by writing flash.
+
+- Set `allow_delta: true` and install one full update.
+- The firmware publishing script (a pyscript on Home Assistant, not in this repo) would make a patch from each kept
+  build to the new one, list them under `ota.delta` in `manifest.json` (`from_sha256`, `path`, `md5`), and delete
+  them with their build.
+- ESPHome's [patch generator](https://github.com/esphome/esphome/blob/dev/esphome/cli/delta_patch.py) imports
+  ESPHome: copy it and replace its two imports. It needs `bsdiff4` and `heatshrink2`.
+- That script could live in this repo, with its web folder name moved out of the code.
+
+## Firmware
+
+- A transfer that stops halfway, after the old playlist was dropped to make room, leaves the loading screen up.
+  Reload the saved playlist after a timeout.
+- `verify_ssl: false` on both the MQTT and HTTP connections of `project-noiram.yaml`: turn verification on.
+- The `force_update` script reinstalls even when the version is unchanged.
+- If internal RAM gets short: `CONFIG_ESP_WIFI_IRAM_OPT` and `CONFIG_ESP_WIFI_RX_IRAM_OPT` set to `"n"` free up to
+  about 19 KB, at the cost of Wi-Fi throughput.
+
+## Editor
+
+- In the GIF import, rename "Borders" to "Background": it is also what transparent areas are filled with.
+- The Lovelace card, the header selects and the colour swatches still build HTML strings; move them to Lit.
+- If keeping the views in sync gets hard (every change has to call `render()`), turn the large parts into Lit
+  components that update themselves.
+
+## Repository
+
+- Add a license (MIT).
+- Validate the Home Assistant and HACS manifests in CI.

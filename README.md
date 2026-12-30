@@ -259,6 +259,8 @@ undo / redo / save / publish).
 - Colour: truncating RGB565 packing, expanded in the preview exactly like the firmware (`(v<<3)|(v>>2)`); no gamma correction
 - `.bdf` / `.pcf` bitmap fonts are not supported, TrueType pixel fonts are
 
+Ideas for later, with what is already known about them, are in [docs/ideas.md](docs/ideas.md).
+
 ## Development
 
 ```
