@@ -280,7 +280,7 @@ CI runs the linters and the tests on every push; the Docker end-to-end run stays
 Two limits are enforced: a cognitive complexity of 15 per function, and 500 lines of code per source file (blank and
 comment lines not counted; tests are exempt).
 
-The editor is plain ES modules in `custom_components/led_playlist/frontend`, with no build step. Its panels are
+The editor is plain ES modules in `custom_components/led_playlist/frontend`, with no build step. Its panels and dialogs are
 [Lit](https://lit.dev) templates; Lit is committed as `vendor/lit.js`, rebuilt with `npm run vendor` after an upgrade.
 State lives on the panel element, and `render()` brings the views up to date after a change.
 
@@ -290,7 +290,7 @@ State lives on the panel element, and `render()` brings the views up to date aft
 | `panel.js` | the editor's state, loading, saving and publishing |
 | `panel/` | the panel's operations: frames, layers, undo, preview, toolbar |
 | `playlist.js` | frames, layers and repeat groups as data, without any DOM |
-| `views/` | the frame list and the property panels |
+| `views/` | the frame list, the property panels and the GIF form |
 | `canvas.js`, `keys.js`, `steppers.js` | pointer, keyboard and touch input |
 | `player.js`, `dialogs/` | full preview, and the playlists, images, GIF import and fonts dialogs |
 | `card.js` | the Lovelace card |

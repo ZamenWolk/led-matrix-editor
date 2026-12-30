@@ -480,3 +480,62 @@ def test_keyboard_shortcuts(editor):
     page.keyboard.press("ArrowRight")
     expect(p.locator("#playInfo")).to_contain_text("Frame 2/3")
     expect(active).to_have_attribute("data-tool", "pencil")
+
+
+def test_playlist_rename_duplicate_and_fresh_fields(editor):
+    p = editor.panel
+    p.locator("#plBtn").click()
+    name = p.locator('#plDlg [data-pl="name"]').first
+    name.fill("Morning")
+    name.press("Tab")
+    expect(p.locator("#plMsg")).to_contain_text('Renamed to "Morning"')
+    expect(p.locator("#plsel option:checked")).to_contain_text("Morning")
+    p.locator("#plNew").fill("left over")
+    p.locator("#plClose").click()
+    p.locator("#plBtn").click()
+    expect(p.locator("#plNew")).to_have_value("")  # a dialog opens as new
+    expect(p.locator("#plMsg")).to_have_text("")
+    p.locator('#plDlg [data-pl="dup"]').click()
+    expect(p.locator("#plsel option:checked")).to_contain_text("Morning copy")
+
+
+def test_image_upload_dialog(editor, tmp_path):
+    from PIL import Image
+
+    p = editor.panel
+    picture = tmp_path / "logo.png"
+    Image.new("RGB", (8, 8), "red").save(picture)
+    p.locator("#imagesBtn").click()
+    p.locator("#imgUp").click()
+    expect(p.locator("#iMsg")).to_have_text("Choose a file and a name")
+    p.locator("#imgFile").set_input_files(str(picture))
+    expect(p.locator("#imgName")).to_have_value("logo.png")
+    p.locator("#imgUp").click()
+    expect(p.locator("#iMsg")).to_have_text("Uploaded logo.png")
+    expect(p.locator("#imgDlg table")).to_contain_text("logo.png")
+    expect(p.locator("#imgName")).to_have_value("")  # ready for the next file
+
+
+def test_gif_dialog_follows_the_options(editor, tmp_path):
+    from PIL import Image
+
+    p = editor.panel
+    gif = tmp_path / "blink.gif"
+    a, b = (Image.new("RGB", (64, 32), c) for c in ("red", "blue"))
+    a.save(gif, save_all=True, append_images=[b], duration=100)
+    p.locator("#gifBtn").click()
+    expect(p.locator("#gifAdd")).to_be_disabled()
+    expect(p.locator("#gifTimesBox")).to_be_hidden()
+    p.locator("#gifFile").set_input_files(str(gif))
+    expect(p.locator("#gifName")).to_have_value("blink")
+    expect(p.locator("#gifPath")).to_have_value("gif/blink.gif")
+    expect(p.locator("#gifOrig")).to_contain_text("Original: 100 ms")
+    p.locator('[data-gif="fit"]').select_option("stretch")
+    expect(p.locator('[data-gif="focus_x"]')).to_be_disabled()
+    p.locator('[data-gif="target"]').select_option("here")
+    expect(p.locator("#gifNameBox")).to_be_hidden()
+    p.locator("#gifTimes").fill("3")
+    expect(p.locator("#gifAdd")).to_be_enabled()
+    p.locator("#gifAdd").click()
+    expect(editor.frames).to_have_count(5)
+    expect(p.locator("#frames .rep").last).to_contain_text("3")
