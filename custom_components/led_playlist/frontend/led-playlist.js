@@ -9,6 +9,13 @@ const uid = () => Math.random().toString(36).slice(2, 14);
 const esc = (s) =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+// Name of a duplicate: "X copy", then "X copy 2", "X copy 3"..., also when duplicating a copy.
+function copyName(name, taken) {
+  const base = (name.replace(/( copy( \d+)?)+$/i, "") || name).slice(0, 50);
+  let out = `${base} copy`;
+  for (let n = 2; taken.includes(out); n++) out = `${base} copy ${n}`;
+  return out;
+}
 // Repeat groups ("repeat signs"): consecutive frames played `times` in a row (2..255), then playback goes on.
 // Wire flags (see encoding.py): bit 0 = frame starts a group, bit 1 = ends it, high byte = repeat count on the end frame.
 const MIN_REPEAT = 2, MAX_REPEAT = 255;
@@ -713,7 +720,7 @@ class LedPlaylistPanel extends HTMLElement {
   _dupFrame() {
     this._pushUndo();
     const copy = JSON.parse(JSON.stringify(this.frame));
-    copy.id = uid(); copy.name += " copy"; copy.layers.forEach((l) => (l.id = uid()));
+    copy.id = uid(); copy.name = copyName(copy.name, this.playlist.frames.map((f) => f.name)); copy.layers.forEach((l) => (l.id = uid()));
     if (this.thumbs[this.frame.id]) this.thumbs[copy.id] = this.thumbs[this.frame.id];
     this.playlist.frames.splice(this.frameIdx + 1, 0, copy);
     this._setDirty(true);
@@ -1152,7 +1159,7 @@ class LedPlaylistPanel extends HTMLElement {
       if (this.layerId === id) this.layerId = (layers[Math.min(i, layers.length - 1)] || {}).id || null;
     } else if (act === "dup") {
       this._syncPixels(); this._pushUndo();
-      const c = JSON.parse(JSON.stringify(layers[i])); c.id = uid(); c.name += " copy";
+      const c = JSON.parse(JSON.stringify(layers[i])); c.id = uid(); c.name = copyName(c.name, layers.map((l) => l.name));
       layers.splice(i + 1, 0, c); this.layerId = c.id;
       this._ensurePixelCanvases(this.frame);
     } else return;
@@ -1542,7 +1549,7 @@ class LedPlaylistPanel extends HTMLElement {
           el.onclick = () => run(async () => {
             if (this.dirty && !(await this._save())) return render("Could not save the open playlist first", true);
             const src = this.playlists.find((x) => x.id === id);
-            const r = await this._ws("playlist_create", { entry_id: this.entryId, name: (src?.name || "Playlist") + " copy", copy_from: id });
+            const r = await this._ws("playlist_create", { entry_id: this.entryId, name: copyName(src?.name || "Playlist", this.playlists.map((p) => p.name)), copy_from: id });
             dlg.close();
             await this._loadEntry(this.entryId, r.playlist_id);
             this._status(`Created "${r.playlist_name}"`, "ok");
