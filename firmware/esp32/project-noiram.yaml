@@ -20,15 +20,14 @@ esphome:
   includes:
     - hub75/hub75_playlist.h
   on_boot:
-    - priority: 800
-      then:
-        - lambda: 'App.set_loop_interval(5);'
-    - priority: -100
-      then:
-        - lambda: 'hub75_playlist::load_saved();'
-        - script.execute: apply_brightness
-        - component.update: display_hub75_1
-        - component.update: playlist_version
+    priority: -100   # after the components are set up
+    then:
+      - lambda: |-
+          App.set_loop_interval(5);      // the default 16 ms is coarse for short frames
+          hub75_playlist::load_saved();
+      - component.update: display_hub75_1   # draw before lighting up the panel
+      - script.execute: apply_brightness
+      - component.update: playlist_version
 
 esp32:
   variant: ESP32S3
