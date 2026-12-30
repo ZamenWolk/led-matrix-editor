@@ -34,7 +34,7 @@ def test_every_frame_keeps_its_time_and_survives_normalisation():
     assert [picture(f).getpixel((64, 32)) for f in result["frames"]] == [RED, GREEN, BLUE]
     playlist = model.normalize_playlist({"frames": result["frames"]}, *SIZE)
     assert playlist["frames"] == result["frames"]
-    assert result["source"] == {"width": 32, "height": 32, "frames": 3, "duration_ms": 210}
+    assert result["source"] == {"width": 32, "height": 32, "frames": 3, "duration_ms": 210, "frame_ms": [60, 80]}
 
 
 def test_contain_shows_the_whole_picture_between_bars_of_the_background_colour():
@@ -66,8 +66,19 @@ def test_trim_and_every_nth_keep_the_playing_time():
     assert [picture(f).getpixel((0, 0)) for f in result["frames"]] == [GREEN, RED]
 
 
-def test_speed_divides_the_time():
-    assert [f["duration_ms"] for f in convert(gif([RED, GREEN], [100, 200]), speed=2)["frames"]] == [50, 100]
+def test_a_time_per_frame_replaces_the_original_ones():
+    result = convert(gif([RED, GREEN, BLUE], [60, 70, 80]), frame_ms=200)
+    assert [f["duration_ms"] for f in result["frames"]] == [200, 200, 200]
+
+
+def test_the_time_per_frame_applies_to_the_frames_that_are_kept():
+    result = convert(gif([RED, GREEN, BLUE, RED], [20, 20, 20, 20]), every=2, frame_ms=100)
+    assert [f["duration_ms"] for f in result["frames"]] == [100, 100]
+
+
+def test_no_time_per_frame_keeps_the_original_ones():
+    for value in (0, "", None):
+        assert [f["duration_ms"] for f in convert(gif([RED, GREEN], [60, 70]), frame_ms=value)["frames"]] == [60, 70]
 
 
 def test_frames_too_short_for_the_panel_are_merged_so_the_speed_is_kept():

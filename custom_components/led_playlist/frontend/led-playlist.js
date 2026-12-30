@@ -1636,7 +1636,7 @@ class LedPlaylistPanel extends HTMLElement {
         <div class="row">${range("focus_x", "Focus left to right", 50, 0, 100)}${range("focus_y", "Focus top to bottom", 50, 0, 100)}</div>
       </div>
       <div class="sec"><h4>Timing</h4>
-        <div class="row">${num("first", "From frame", 1, 1, 2000)}${num("last", "To frame (0 = end)", 0, 0, 2000)}${num("every", "Keep every Nth", 1, 1, 50)}${num("speed", "Speed (x)", 1, 0.1, 10, 0.1)}</div>
+        <div class="row">${num("first", "From frame", 1, 1, 2000)}${num("last", "To frame (0 = end)", 0, 0, 2000)}${num("every", "Keep every Nth", 1, 1, 50)}<label>Time per frame (ms)<input type="number" data-gif="frame_ms" min="40" step="10" placeholder="original"><span id="gifOrig">&nbsp;</span></label></div>
       </div>
       <div class="sec"><h4>Colours</h4>
         <div class="row">${sel("colors", "Colours (fewer = smaller)", [["0", "All"], ["64", "64"], ["32", "32"], ["16", "16"], ["8", "8"], ["4", "4"]], "0")}
@@ -1684,6 +1684,8 @@ class LedPlaylistPanel extends HTMLElement {
           const r = await this._ws("import_animation", { entry_id: this.entryId, path, options });
           if (seq !== this._gifSeq) return;
           result = r; say(""); q("gifAdd").disabled = false;
+          const [lo, hi] = r.source.frame_ms;
+          q("gifOrig").textContent = `Original: ${lo === hi ? lo : `${lo} to ${hi}`} ms. Empty keeps it.`;
           const s = r.stats;
           q("gifInfo").textContent = `Source: ${r.source.width}x${r.source.height}, ${r.source.frames} frame(s), ${(r.source.duration_ms / 1000).toFixed(2)} s. ` +
             `Result: ${s.frames} frame(s), ${(s.duration_ms / 1000).toFixed(2)} s, ${(s.bytes / 1024).toFixed(0)} KB to send` +

@@ -14,7 +14,7 @@ from PIL import Image, ImageEnhance, ImageOps
 
 from .encoding import HEADER_BYTES, MIN_DURATION_MS, encode_pixels
 from .images import MAX_IMAGE_PIXELS
-from .model import MAX_DURATION_MS, MAX_UI_FRAMES, PNG_PREFIX, _choice, _color, _float, _int, new_id
+from .model import MAX_DURATION_MS, MAX_UI_FRAMES, PNG_PREFIX, _choice, _color, _int, new_id
 from .renderer import device_view, hex_to_rgb, to_raw565
 
 MAX_SOURCE_FRAMES = 2000
@@ -22,6 +22,12 @@ MAX_DECODED_PIXELS = 500_000_000  # all source frames together: bounds the time 
 MAX_PNG_TOTAL = 3_000_000  # characters; the editor saves the whole playlist in one websocket message
 FLASH_PLAYLIST_BYTES = 0x100000 - 0x1000  # "playlist" partition of the firmware minus its header sector
 FLASH_RECORD_BYTES = 12  # per frame, next to the pixel data
+
+
+def _frame_ms(value: Any) -> int:
+    """Time every frame is shown, or 0 to keep the times of the animation."""
+    ms = _int(value, 0, 0, MAX_DURATION_MS)
+    return max(MIN_DURATION_MS, ms) if ms else 0
 
 
 def normalize_options(raw: Any) -> dict:
@@ -35,7 +41,7 @@ def normalize_options(raw: Any) -> dict:
         "first": _int(raw.get("first"), 1, 1, MAX_SOURCE_FRAMES),
         "last": _int(raw.get("last"), 0, 0, MAX_SOURCE_FRAMES),  # 0 = to the end
         "every": _int(raw.get("every"), 1, 1, 50),
-        "speed": _float(raw.get("speed"), 1.0, 0.1, 10.0),
+        "frame_ms": _frame_ms(raw.get("frame_ms")),
         "colors": _int(raw.get("colors"), 0, 0, 256),  # 0 = all
         "brightness": _int(raw.get("brightness"), 100, 20, 300),
         "contrast": _int(raw.get("contrast"), 100, 20, 300),
@@ -49,6 +55,7 @@ def _decode(source, size: tuple[int, int], opt: dict) -> tuple[list[tuple[Image.
     background = hex_to_rgb(opt["background"]) + (255,)
     kept: list[tuple[Image.Image, int]] = []
     total_ms = count = 0
+    times: set[int] = set()  # the display times found in the animation
     try:
         with Image.open(source) as im:
             width, height = im.size
@@ -63,6 +70,7 @@ def _decode(source, size: tuple[int, int], opt: dict) -> tuple[list[tuple[Image.
                 ms = im.info.get("duration") or 0
                 ms = 100 if ms <= 10 else ms  # what browsers do with "as fast as possible"
                 total_ms += ms
+                times.add(ms)
                 if not first <= index <= last:
                     continue
                 if (index - first) % opt["every"]:
@@ -91,7 +99,10 @@ def _decode(source, size: tuple[int, int], opt: dict) -> tuple[list[tuple[Image.
         raise ValueError("not a readable image") from err
     if not kept:
         raise ValueError("no frames in that range")
-    return kept, {"width": width, "height": height, "frames": count, "duration_ms": total_ms}
+    return kept, {
+        "width": width, "height": height, "frames": count, "duration_ms": total_ms,
+        "frame_ms": [min(times), max(times)],
+    }
 
 
 def _adjust(frames: list[Image.Image], opt: dict) -> list[Image.Image]:
@@ -124,11 +135,9 @@ def convert(source, size: tuple[int, int], options: Any = None) -> dict:
 
     # What the panel receives. Then: frames too short for it, or identical to the one before, are merged.
     shots: list[list] = []  # [raw565, ms]
-    carry = 0.0
     for picture, (_, ms) in zip(pictures, kept):
         raw = to_raw565(picture)
-        ms = ms / opt["speed"] + carry
-        carry = 0.0
+        ms = opt["frame_ms"] or ms
         if shots and (raw == shots[-1][0] or shots[-1][1] < MIN_DURATION_MS):
             shots[-1][1] += ms  # a too short shot swallows the next one, so the animation keeps its speed
         else:

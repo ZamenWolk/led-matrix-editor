@@ -17,7 +17,7 @@ It is a custom integration (backend) with a sidebar editor panel and a Lovelace 
 - **Fonts**: download from **Google Fonts** in one click, or copy `.ttf` / `.otf` files into
   `<config>/led_playlist/fonts/` (sub-folders allowed; optional extra directory in the options)
 - **Import GIF** (also animated WebP / PNG): a new playlist, or frames inserted into the open one. You choose the
-  framing (crop with a movable focus, borders or stretch), the range of frames, every Nth frame, the speed, the number
+  framing (crop with a movable focus, borders or stretch), the range of frames, every Nth frame, the time per frame (the original one is shown), the number
   of colours, brightness, contrast and saturation, with an animated preview and the size as sent. The frames are
   ordinary pixel frames, editable afterwards. Frames shorter than 40 ms are merged so the speed is kept
 - **▶ Preview** in the editor plays the open playlist, unsaved edits included, with its display times and repeat groups
