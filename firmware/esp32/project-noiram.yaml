@@ -123,6 +123,7 @@ mqtt:
   broker: !secret project_noiram__mqtt_broker
   port: 8883
   tls: true             # port 8883 alone does not switch TLS on
+  verify_ssl: true      # private or self-signed CA: add certificate_authority
   # skip_cert_cn_check: true   # only if TLS fails on the certificate name check
   username: !secret project_noiram__mqtt_user
   password: !secret project_noiram__mqtt_pass
@@ -153,13 +154,12 @@ mqtt:
         - script.execute: force_update
   clean_session: true
   idf_send_async: true
-  verify_ssl: false
 
 # ---- Firmware updates ------------------------------------------------------
 
 http_request:
   timeout: 30s
-  verify_ssl: false
+  verify_ssl: true      # also guards the firmware download; private CA: ca_certificate_path
 
 ota:
   - platform: http_request
