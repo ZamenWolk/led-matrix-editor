@@ -10,6 +10,9 @@ substitutions:
   max_brightness: "40"   # placeholder, put your value here
   brightness_levels: "10"
   encoder_step: "1"
+  # Frequent on Wi-Fi, sparse on the modem, where every message is paid data.
+  report_every: ${ {'wifi':'1min', 'modem':'1h'}[link] }           # sensors
+  update_check_every: ${ {'wifi':'1h', 'modem':'24h'}[link] }      # firmware; MQTT can trigger one anytime
   ota_auth: !secret project_noiram__ota_auth
   ota_host: !secret project_noiram__ota_host
 
@@ -37,17 +40,17 @@ substitutions:
           ber:
             name: Ber
             filters:
-              - throttle: 10min
+              - throttle: ${report_every}
           rssi:
             name: Rssi
             filters:
-              - throttle: 10min
+              - throttle: ${report_every}
       text_sensor:
         - platform: modem
           network_type:
             name: Network Type
             filters:
-              - throttle: 10min
+              - throttle: ${report_every}
       script:
         - id: link_off
           then:
@@ -101,7 +104,7 @@ logger:
   initial_level: DEBUG   # what you get after each boot
 
 debug:
-  update_interval: 1min
+  update_interval: ${report_every}
 
 # ---- Network ---------------------------------------------------------------
 
@@ -168,7 +171,7 @@ update:
     id: update_http_request_1
     source: https://${ota_auth}@${ota_host}/fw/${friendly_name}/manifest.json
     device_class: firmware
-    update_interval: never  # start_network sets it to 24h once the network has settled
+    update_interval: never  # start_network sets it once the network has settled
 
 # ---- Outputs: the panel and the status LED ---------------------------------
 
@@ -232,10 +235,10 @@ script:
             mqtt.connected:
           timeout: 60s      # check for updates even if MQTT is broken
       - delay: 20s          # time for the retained playlist to arrive and be saved
-      # First check within 5 s, then daily. Each one is a TLS handshake over 4G; MQTT can trigger one anytime.
+      # First check within 5 s, then on the schedule. Each one is a TLS handshake.
       - component.resume:
           id: update_http_request_1
-          update_interval: 24h
+          update_interval: ${update_check_every}
   - id: apply_brightness
     then:
       - hub75.set_brightness:
@@ -388,41 +391,27 @@ sensor:
   - platform: uptime
     name: Uptime
     id: sensor_uptime_1
-    update_interval: 600s
+    update_interval: ${report_every}
     expire_after: 2h
   - platform: internal_temperature
     name: Internal Temperature
-    update_interval: 10min
+    update_interval: ${report_every}
     expire_after: 2h
   - platform: debug
     free:
       name: Heap Free
-      filters:
-        - throttle: 10min
     block:
       name: "Heap Max Block"
-      filters:
-        - throttle: 10min
     min_free:
       name: "Heap Min Free"
-      filters:
-        - throttle: 10min
     fragmentation:
       name: "Heap Fragmentation"
-      filters:
-        - throttle: 10min
     loop_time:
       name: "Loop Time"
-      filters:
-        - throttle: 10min
     psram:
       name: "Free PSRAM"
-      filters:
-        - throttle: 10min
     cpu_frequency:
       name: "CPU Frequency"
-      filters:
-        - throttle: 10min
 
 # ---- Other entities shown in Home Assistant --------------------------------
 
