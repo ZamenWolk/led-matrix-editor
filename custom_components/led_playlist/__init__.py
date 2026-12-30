@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from pathlib import Path
 
@@ -38,14 +39,22 @@ SERVICE_PUBLISH_SCHEMA = vol.Schema(
 )
 
 
+def _frontend_version() -> str:
+    """A hash of every frontend file, put in the URL: the modules import each other by relative path, so a new
+    release gets new addresses for all of them and no browser mixes old files with new ones."""
+    digest = hashlib.sha256()
+    for path in sorted(FRONTEND_DIR.rglob("*.js")):
+        digest.update(path.relative_to(FRONTEND_DIR).as_posix().encode() + b"\0" + path.read_bytes())
+    return digest.hexdigest()[:12]
+
+
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Register the (global) frontend, websocket API and service once."""
-    js = FRONTEND_DIR / "led-playlist.js"
-    version = int(js.stat().st_mtime) if js.exists() else 0
+    static_url = f"{STATIC_URL}/{await hass.async_add_executor_job(_frontend_version)}"
     await hass.http.async_register_static_paths(
-        [StaticPathConfig(STATIC_URL, str(FRONTEND_DIR), cache_headers=False)]
+        [StaticPathConfig(static_url, str(FRONTEND_DIR), cache_headers=False)]
     )
-    module_url = f"{STATIC_URL}/led-playlist.js?v={version}"
+    module_url = f"{static_url}/led-playlist.js"
     # Loaded on every dashboard so the `custom:led-playlist-card` element is always defined.
     frontend.add_extra_js_url(hass, module_url)
     await panel_custom.async_register_panel(

@@ -171,8 +171,11 @@ async def main() -> int:
         check("ws list returns the display", r["success"] and r["result"][0]["entry_id"] == entry_id, str(r))
         r = await w.call(type="get_panels")
         check("sidebar panel registered", "led-playlist" in r["result"])
-        async with http.get(f"{HA}/led_playlist_static/led-playlist.js") as sr:
-            check("frontend JS is served", sr.status == 200 and "led-playlist-panel" in await sr.text())
+        url = r["result"]["led-playlist"]["config"]["_panel_custom"]["module_url"]
+        async with http.get(f"{HA}{url}") as sr:
+            check("frontend JS is served from a versioned folder", sr.status == 200 and "panel.js" in await sr.text(), url)
+        async with http.get(f"{HA}{url.rsplit('/', 1)[0]}/dialogs/gif.js") as sr:
+            check("the frontend modules are served next to it", sr.status == 200 and "openGif" in await sr.text())
         r = await w.call(type="led_playlist/get", entry_id=entry_id)
         playlist = r["result"]["playlist"]
         st = r["result"]["status"]
@@ -296,6 +299,7 @@ async def main() -> int:
             check("upload over 15 MB is rejected", r.status == 400 and "too large" in (await r.text()), str(r.status))
         # a phone-style photo: 4032x3024, ~9 MB, stored sideways with an EXIF rotation flag
         import io
+
         from PIL import Image as PILImage
         photo = PILImage.effect_noise((4032, 3024), 60).convert("RGB")
         exif = PILImage.Exif()
@@ -310,6 +314,7 @@ async def main() -> int:
         check("images listed after the upload (16 icons + the photo)", r["success"] and len(r["result"]["images"]) == 17)
         # an animated GIF, converted to frames by HA
         from io import BytesIO
+
         from PIL import Image as GifImage
         shots = [GifImage.new("RGB", (32, 32), c) for c in ((255, 0, 0), (0, 0, 255))]
         buf = BytesIO()

@@ -43,11 +43,13 @@ def server(tmp_path):
     proc = subprocess.Popen([sys.executable, "-B", str(ROOT / "dev" / "server.py"), str(port)],
                             env={**os.environ, "LED_PLAYLIST_DEV_DATA": str(tmp_path)})
     url = f"http://127.0.0.1:{port}"
-    for _ in range(100):
+    deadline = time.monotonic() + 60  # the first start compiles the renderer's imports, which can be slow
+    while True:
         try:
             urllib.request.urlopen(url, timeout=1)
             break
         except OSError:
+            assert proc.poll() is None and time.monotonic() < deadline, "the dev server did not start"
             time.sleep(0.1)
     yield url
     proc.terminate()
@@ -279,8 +281,8 @@ def test_card(editor):
 # ---- things must not blink or freeze while the server answers
 def slow(editor, ms=150):
     """Delay every server call, as a real Home Assistant does, and log the render requests."""
-    editor.js(f"""const real = el._ws.bind(el); window.__log = []; window.__busy = 0;
-        el._ws = async (type, data) => {{ window.__log.push(type); window.__busy++; window.__peak = Math.max(window.__peak || 0, window.__busy);
+    editor.js(f"""const real = el.ws.bind(el); window.__log = []; window.__busy = 0;
+        el.ws = async (type, data) => {{ window.__log.push(type); window.__busy++; window.__peak = Math.max(window.__peak || 0, window.__busy);
           await new Promise(r => setTimeout(r, {ms})); try {{ return await real(type, data); }} finally {{ window.__busy--; }} }};""")
 
 
