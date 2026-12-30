@@ -6,6 +6,7 @@ over MQTT, keeps the playlist in PSRAM, cycles it locally and saves it to flash 
 | File | Purpose |
 |---|---|
 | `hub75/hub75_playlist.h` | C++ include: frame receiver, RLE decoder, local playback timer, flash save/load, drawing |
+| `hub75/loading.png` | 128x64 loading screen used by `project-noiram.yaml` |
 | `esp32.example.yaml` | ESPHome config using it (ESP32-S3, HUB75, MQTT over TLS, SIM7670 4G modem, HTTP OTA) |
 
 The wire format is documented at the top of `hub75_playlist.h` and in the main README. It must stay in sync with

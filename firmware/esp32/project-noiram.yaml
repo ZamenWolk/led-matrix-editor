@@ -244,10 +244,10 @@ sensor:
       filters:
         - throttle: 10min
 
-font:
-  - file: "gfonts://Roboto"   # downloaded at build time, stored in the firmware
-    id: loading_font
-    size: 14
+image:
+  - file: hub75/loading.png   # 128x64, black and white, compiled into the firmware
+    id: loading_image
+    type: BINARY
 
 display:
   - platform: hub75
@@ -258,7 +258,7 @@ display:
     update_interval: never
     lambda: |-
       if (hub75_playlist::loading)
-        it.print(64, 32, id(loading_font), TextAlign::CENTER, "Loading...");
+        it.image(0, 0, id(loading_image));
       else
         hub75_playlist::draw(it);
     brightness: 0   # apply_brightness sets the real value in on_boot
