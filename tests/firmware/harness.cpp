@@ -2,6 +2,8 @@
 //
 //   harness play  <frame message files...>   feed the frames, print the frames shown over time
 //   harness flash <frame message files...>   same, but save to "flash" and reload first
+//   harness swap  <bytes> <n> <files...>    feed n files (a playlist) and save it, limit the frame
+//                                           memory to <bytes>, feed the other files, print the state
 //
 // Output: "ACTIVE" (or "INCOMPLETE") then "TRACE i i i ..." with the index of the frame shown at the start and
 // after every frame change, with a 10 ms loop like the ESPHome interval. The first line says if
@@ -22,6 +24,24 @@ static std::string slurp(const char *path) {
 int main(int argc, char **argv) {
   if (argc < 3)
     return 2;
+  if (std::string(argv[1]) == "swap") {
+    using namespace hub75_playlist;
+    const int old_files = std::atoi(argv[3]);
+    for (int i = 4; i < 4 + old_files; i++)
+      on_frame(slurp(argv[i]));
+    if (!save_active())
+      return 1;
+    esphome::stub_ram_limit = std::strtoul(argv[2], nullptr, 10);
+    int activations = 0, loading_redraws = 0;
+    for (int i = 4 + old_files; i < argc; i++) {
+      activations += on_frame(slurp(argv[i]));
+      if (tick() && loading)
+        loading_redraws++;
+    }
+    std::printf("version=%X frames=%zu loading=%d activations=%d loading_redraws=%d\n", (unsigned) active.version,
+                active.frames.size(), loading ? 1 : 0, activations, loading_redraws);
+    return 0;
+  }
   const bool via_flash = std::string(argv[1]) == "flash";
   bool active_now = false;
   for (int i = 2; i < argc; i++)

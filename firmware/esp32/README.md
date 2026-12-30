@@ -40,6 +40,10 @@ The wire format is documented at the top of `hub75_playlist.h` and in the main R
 - A 10 ms `interval` calls `hub75_playlist::tick()`, which advances frames using each frame's display time. Repeat
   groups (frame `flags`, see the top of `hub75_playlist.h`) are played by `advance()`: at the frame that ends a group it
   jumps back to the group's first frame until the repeat count is used up. Malformed groups are logged and ignored.
+- If the old and new playlists do not fit in PSRAM together, the old one is dropped as soon as memory runs out and
+  `hub75_playlist::loading` is set until the new one is complete. A new one that does not fit on its own is ignored and
+  the saved one is loaded back. `draw()` does not look at `loading`: to show a loading screen, test it in the display
+  lambda (see `project-noiram.yaml`).
 - The flags are saved to flash with each frame (they use bytes that were reserved before), so playlists saved by older
   firmware still load, without groups.
 - `tests/firmware/` builds this header on the host with stubbed ESPHome / ESP-IDF headers and checks the playback order,

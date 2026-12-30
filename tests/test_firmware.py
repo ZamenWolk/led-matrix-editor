@@ -92,3 +92,49 @@ def test_malformed_groups_play_as_plain_frames(harness, tmp_path, flags):
     trace, log = _run(harness, tmp_path, flags)
     assert "malformed repeat groups" in log
     assert trace == _expected(list(range(len(flags))), len(trace))
+
+
+def _playlist(tmp_path, name, version, count):
+    """Frame files of a playlist of raw (incompressible, 16 KiB) frames."""
+    paths = []
+    for i in range(count):
+        pixels = b"".join(((n + i) % 65536).to_bytes(2, "big") for n in range(W * H))
+        msg = encoding.build_message(
+            encoding=encoding.ENC_RAW, payload=pixels, version=version, index=i, count=count,
+            duration_ms=50, width=W, height=H,
+        )
+        path = tmp_path / f"{name}{i}.bin"
+        path.write_bytes(msg)
+        paths.append(str(path))
+    return paths
+
+
+def _swap(harness, budget_frames, old, new):
+    args = [str(harness), "swap", str(budget_frames * W * H * 2), str(len(old)), *old, *new]
+    done = subprocess.run(args, capture_output=True, text=True)
+    assert done.returncode == 0, done.stdout + done.stderr
+    return dict(item.split("=") for item in done.stdout.split()), done.stderr
+
+
+def test_old_playlist_stays_while_the_new_one_fits_beside_it(harness, tmp_path):
+    state, _ = _swap(harness, 6, _playlist(tmp_path, "a", 0xA, 3), _playlist(tmp_path, "b", 0xB, 3))
+    assert state == {"version": "B", "frames": "3", "loading": "0", "activations": "1", "loading_redraws": "0"}
+
+
+def test_old_playlist_is_dropped_when_the_new_one_does_not_fit_beside_it(harness, tmp_path):
+    state, _ = _swap(harness, 4, _playlist(tmp_path, "a", 0xA, 3), _playlist(tmp_path, "b", 0xB, 3))
+    assert state == {"version": "B", "frames": "3", "loading": "0", "activations": "1", "loading_redraws": "1"}
+
+
+def test_saved_playlist_comes_back_when_the_new_one_is_too_big(harness, tmp_path):
+    new = _playlist(tmp_path, "b", 0xB, 4)
+    state, log = _swap(harness, 2, _playlist(tmp_path, "a", 0xA, 2), new)
+    assert state["version"] == "A" and state["frames"] == "2" and state["loading"] == "0"
+    assert log.count("does not fit") == 1  # the rest of the rejected playlist is ignored
+
+
+def test_resend_of_a_rejected_playlist_is_tried_again(harness, tmp_path):
+    new = _playlist(tmp_path, "b", 0xB, 3)
+    state, log = _swap(harness, 2, _playlist(tmp_path, "a", 0xA, 2), new + new)
+    assert state["version"] == "A"
+    assert log.count("does not fit") == 2

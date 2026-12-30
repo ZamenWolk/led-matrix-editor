@@ -244,6 +244,11 @@ sensor:
       filters:
         - throttle: 10min
 
+font:
+  - file: "gfonts://Roboto"   # downloaded at build time, stored in the firmware
+    id: loading_font
+    size: 14
+
 display:
   - platform: hub75
     id: display_hub75_1
@@ -252,7 +257,10 @@ display:
     panel_height: 64
     update_interval: never
     lambda: |-
-      hub75_playlist::draw(it);
+      if (hub75_playlist::loading)
+        it.print(64, 32, id(loading_font), TextAlign::CENTER, "Loading...");
+      else
+        hub75_playlist::draw(it);
     brightness: 0   # apply_brightness sets the real value in on_boot
     double_buffer: true
 

@@ -1,8 +1,10 @@
 #pragma once
-// HUB75 playlist: frames received over MQTT are kept in RAM (PSRAM when the
+// HUB75 playlist: frames received over MQTT are kept in RAM (PSRAM only when the
 // board has it), as they were sent (raw or RLE), and cycled locally with
 // millis(). A new playlist is assembled on the side and only replaces the
-// current one once every frame has arrived. The active playlist is saved to a
+// current one once every frame has arrived. If both do not fit in memory, the
+// current one is dropped early and `loading` is set until the new one is in; if the
+// new one does not fit on its own, the saved playlist is loaded back. The active playlist is saved to a
 // flash partition labelled "playlist" (see partitions.csv) and loaded at boot.
 //
 // Wire format (must match custom_components/led_playlist/encoding.py). Each MQTT message
@@ -43,6 +45,7 @@
 
 #include "esphome/core/application.h"
 #include "esphome/core/color.h"
+#include "esphome/core/defines.h"
 #include "esphome/core/hal.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
@@ -65,11 +68,21 @@ static constexpr uint16_t FLAG_GROUP_START = 0x01;
 static constexpr uint16_t FLAG_GROUP_END = 0x02;
 static constexpr uint16_t MIN_REPEAT = 2;  // must match MIN_REPEAT in encoding.py
 
-// A buffer in PSRAM when available (internal RAM otherwise), freed automatically.
+// Frame memory: PSRAM only when the board has it, so a big playlist cannot eat the internal
+// RAM that Wi-Fi and TLS need (the default allocator falls back to it).
+inline esphome::RAMAllocator<uint8_t> frame_allocator() {
+#ifdef USE_PSRAM
+  return {esphome::RAMAllocator<uint8_t>::ALLOC_EXTERNAL};
+#else
+  return {};
+#endif
+}
+
+// A frame buffer, freed automatically.
 class Blob {
  public:
   Blob() = default;
-  explicit Blob(size_t size) : size_(size), data_(size ? esphome::RAMAllocator<uint8_t>().allocate(size) : nullptr) {
+  explicit Blob(size_t size) : size_(size), data_(size ? frame_allocator().allocate(size) : nullptr) {
     if (!data_)
       size_ = 0;
   }
@@ -93,7 +106,7 @@ class Blob {
 
   void reset() {
     if (data_)
-      esphome::RAMAllocator<uint8_t>().deallocate(data_, size_);
+      frame_allocator().deallocate(data_, size_);
     data_ = nullptr;
     size_ = 0;
   }
@@ -139,6 +152,13 @@ inline size_t current = 0;
 inline uint32_t shown_since = 0;
 inline size_t group_start = 0;  // first frame of the group being played
 inline uint16_t group_pass = 0;  // passes of that group already completed
+// True = show the loading screen instead of the playlist (playback waits). Set until a playlist
+// is active and while one is replaced without room to keep the old one; free to set from YAML.
+inline bool loading = true;
+inline bool loading_drawn = true;   // value of `loading` at the last redraw asked by tick()
+inline uint32_t rejected_version = 0;  // playlist that did not fit in memory
+
+inline bool load_saved();
 
 // Start showing `active` from its first frame.
 inline void restart_playback() {
@@ -146,6 +166,7 @@ inline void restart_playback() {
   group_start = 0;
   group_pass = 0;
   shown_since = esphome::millis();
+  loading = loading_drawn = false;  // the caller redraws
 }
 
 // True when the frames' group flags are valid: groups are closed, do not nest, and repeat
@@ -263,6 +284,11 @@ inline bool on_frame(const std::string &msg) {
   }
   if (version == active.version)
     return false;  // already showing this playlist
+  if (version == rejected_version) {
+    if (index != 0)
+      return false;  // the rest of a playlist that did not fit
+    rejected_version = 0;  // sent again: try again
+  }
 
   if (version != staging.version || staging.frames.size() != count) {
     staging = Playlist{};  // drop any half-received older playlist
@@ -271,9 +297,18 @@ inline bool on_frame(const std::string &msg) {
   }
 
   Blob blob(len);
+  if (!blob && !active.frames.empty()) {
+    ESP_LOGW(TAG, "No room for both playlists, dropping %08X", (unsigned) active.version);
+    active = Playlist{};
+    loading = true;
+    blob = Blob(len);
+  }
   if (!blob) {
-    ESP_LOGE(TAG, "Out of memory for frame %u/%u (%u bytes)", index + 1, count, (unsigned) len);
+    ESP_LOGE(TAG, "Playlist %08X does not fit in memory (frame %u/%u, %u bytes)", (unsigned) version, index + 1,
+             count, (unsigned) len);
     staging = Playlist{};
+    rejected_version = version;
+    load_saved();  // bring back the previous one, if there is one
     return false;
   }
   std::memcpy(blob.data(), data, len);
@@ -318,9 +353,14 @@ inline void advance() {
   current = next;
 }
 
-// Call often (e.g. every 20 ms). Returns true when the next frame is due.
+// Call often (e.g. every 20 ms). Returns true when the display needs a redraw: the next frame is
+// due, or `loading` changed.
 inline bool tick() {
-  if (active.frames.size() < 2)
+  if (loading != loading_drawn) {
+    loading_drawn = loading;
+    return true;
+  }
+  if (loading || active.frames.size() < 2)
     return false;
   const uint32_t now = esphome::millis();
   const uint32_t dur = active.frames[current].duration_ms;
