@@ -16,8 +16,8 @@ from .encoding import (
 )
 from .images import recolor, resize_image, target_size
 from .mdi import normalize_name
-from .svgpath import PathError, rasterize
 from .model import PNG_PREFIX
+from .svgpath import PathError, rasterize
 
 
 def hex_to_rgb(value: str) -> tuple[int, int, int]:
@@ -139,7 +139,7 @@ def render_text_layer(
     else:
         y = layer["y"]
     y += pad_top
-    for (a, b), line in zip(spans, lines):
+    for (a, _), line in zip(spans, lines):
         if line:
             width = font.getlength(line, mode=mode)
             if layer["align"] == "center":

@@ -19,7 +19,9 @@ pkg = types.ModuleType("lp")
 pkg.__path__ = [str(PKG_DIR)]
 sys.modules["lp"] = pkg
 
-from lp import animation, encoding, fonts, images as imglib, mdi as mdilib, model, renderer  # noqa: E402
+from lp import animation, encoding, fonts, model, renderer  # noqa: E402
+from lp import images as imglib  # noqa: E402
+from lp import mdi as mdilib  # noqa: E402
 
 W, H = 128, 64
 DATA = Path(os.environ.get("LED_PLAYLIST_DEV_DATA") or ROOT / "dev" / "data")  # the UI tests use a throwaway one

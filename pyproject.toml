@@ -1,0 +1,12 @@
+# Tool settings only: the integration is installed by Home Assistant from custom_components/, not as a package.
+[tool.ruff]
+target-version = "py313"
+line-length = 160
+
+[tool.ruff.lint]
+# real mistakes and import order; the compact one-liner style of the code is left alone
+select = ["E4", "E7", "E9", "F", "I", "B"]
+ignore = ["E702", "E741", "B905"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

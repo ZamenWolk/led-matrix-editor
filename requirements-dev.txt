@@ -1,0 +1,7 @@
+aiohttp
+jinja2
+paho-mqtt
+pillow
+playwright
+pytest
+ruff

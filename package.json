@@ -1,0 +1,14 @@
+{
+  "name": "led-playlist",
+  "private": true,
+  "type": "module",
+  "description": "Development tooling for the LED Playlist frontend (nothing here is needed to run the integration).",
+  "scripts": {
+    "lint": "eslint custom_components/led_playlist/frontend"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.17.0",
+    "globals": "^17.15.1"
+  }
+}

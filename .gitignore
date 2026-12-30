@@ -16,3 +16,4 @@ dev/e2e/config/blueprints/
 dev/e2e/config/*.log*
 dev/e2e/config/*.yaml.bak
 !dev/e2e/config/configuration.yaml
+node_modules/

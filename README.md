@@ -262,9 +262,25 @@ undo / redo / save / publish).
 ## Development
 
 ```
-uv venv .venv-test --python 3.13 && uv pip install --python .venv-test pytest pillow aiohttp jinja2 paho-mqtt
-.venv-test/bin/python -m pytest tests               # encoder, RLE, renderer, model, fonts, and the firmware header run on the host (needs a C++ compiler)
+uv venv .venv-test --python 3.13 && uv pip install --python .venv-test -r requirements-dev.txt
+.venv-test/bin/playwright install chromium          # once, for the browser tests
+npm ci                                              # once, for the JavaScript linter
+
+.venv-test/bin/python -m pytest                     # encoder, renderer, model, the firmware header on the host (needs a C++ compiler), the editor in a browser
+.venv-test/bin/ruff check . && npm run lint
 .venv-test/bin/python dev/server.py 8765            # UI against the real renderer, no HA needed
 dev/e2e/up.sh && .venv-test/bin/python dev/e2e/e2e.py   # real HA + Mosquitto in Docker, ESP simulated
 dev/e2e/down.sh
 ```
+
+CI runs the linters and the tests on every push; the Docker end-to-end run stays local.
+
+The editor is plain ES modules in `custom_components/led_playlist/frontend`, with no build step:
+
+| Module | Contents |
+| --- | --- |
+| `panel.js` | the editor's state, and the frame and layer operations |
+| `canvas.js`, `keys.js`, `steppers.js` | pointer, keyboard and touch input |
+| `player.js`, `dialogs/` | full preview, and the playlists, images, GIF import and fonts dialogs |
+| `card.js` | the Lovelace card |
+| `util.js`, `display.js` | shared helpers, and how a panel image is drawn |

@@ -4,9 +4,8 @@ import base64
 import io
 
 import pytest
-from PIL import Image
-
 from led_playlist_core import animation, model
+from PIL import Image
 
 SIZE = (128, 64)
 RED, GREEN, BLUE = (255, 0, 0), (0, 255, 0), (0, 0, 255)

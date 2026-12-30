@@ -9,7 +9,6 @@ import subprocess
 from pathlib import Path
 
 import pytest
-
 from led_playlist_core import encoding
 
 ROOT = Path(__file__).parent.parent

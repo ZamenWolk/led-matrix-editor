@@ -4,9 +4,8 @@ import random
 import struct
 
 import pytest
-from PIL import Image
-
 from led_playlist_core import encoding, fonts, model, renderer
+from PIL import Image
 
 W, H = 128, 64
 SIZE = (W, H)
@@ -417,7 +416,8 @@ def test_colour_tags_do_not_change_the_layout(reg):
         tagged, box_tag = renderer.render_frame(
             _text_frame(text="He[c=#00ff00]llo[/c] w[c=#0000ff]or[/c]ld", **kw), {}, reg, SIZE)
         assert list(box_tag.values()) == list(box_plain.values())
-        ink = lambda im: {i for i, px in enumerate(im.get_flattened_data()) if px != (0, 0, 0)}
+        def ink(im):
+            return {i for i, px in enumerate(im.get_flattened_data()) if px != (0, 0, 0)}
         assert ink(tagged) == ink(plain)
 
 
@@ -464,6 +464,7 @@ def test_device_view_quantises_to_565(reg):
 # ---------------------------------------------------------------- fonts
 def test_font_registry_scans_and_loads(tmp_path):
     import shutil
+
     from PIL import ImageFont
 
     # borrow any TrueType font Pillow can find to prove scan + id + load work
@@ -515,6 +516,7 @@ def test_text_layer_fallback_normalised():
 
 # ---------------------------------------------------------------- image layers
 from led_playlist_core import images as imglib  # noqa: E402
+
 from tests.conftest import PKG_DIR  # noqa: E402
 
 
@@ -895,7 +897,8 @@ def test_image_layer_fit_width_and_fractional_scale(reg, tmp_path):
 # ---------------------------------------------------------------- Material icons
 import json as _json  # noqa: E402
 
-from led_playlist_core import mdi as mdilib, svgpath  # noqa: E402
+from led_playlist_core import mdi as mdilib  # noqa: E402
+from led_playlist_core import svgpath  # noqa: E402
 
 SQUARE = "M4 4H20V20H4Z"
 SQUARE_HOLE = "M2 2H22V22H2Z M8 8V16H16V8Z"          # inner square wound the other way: a hole
@@ -1052,5 +1055,5 @@ def test_every_real_icon_parses_if_ha_data_is_around():
     st = mdilib.MdiIcons(real)
     st.path("zzz-none")  # forces the full scan
     assert len(st._everything) > 7000
-    for name, path in st._everything.items():
+    for path in st._everything.values():
         svgpath.parse_path(path)
