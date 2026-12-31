@@ -7,7 +7,7 @@
 substitutions:
   # wifi, modem, or both: Wi-Fi first, the modem if Wi-Fi is not there at boot
   # (or on the command line: esphome -s link both ...)
-  link: wifi
+  link: both
   wifi_timeout: 30s      # "both" only: how long Wi-Fi gets before the modem takes over
   friendly_name: project-noiram
   max_brightness_usb: "40"   # placeholder, put your value here
@@ -40,7 +40,9 @@ substitutions:
             - wifi.disable:
         - id: link_on
           then:
-            - delay: 1ms
+            - text_sensor.template.publish:
+                id: connection
+                state: "Wi-Fi"
         - id: start_update_checks
           then:
             # First check within 5 s, then on the schedule. Each one is a TLS handshake.
@@ -73,6 +75,9 @@ substitutions:
             - modem.disable:
         - id: link_on
           then:
+            - text_sensor.template.publish:
+                id: connection
+                state: "Modem"
             - delay: 2s
             - modem.enable:
         - id: start_update_checks
@@ -103,6 +108,9 @@ substitutions:
                     wifi.connected:
                 then:
                   - wifi.disable:
+                  - text_sensor.template.publish:
+                      id: connection
+                      state: "Modem"
                   - modem.enable:
                   - component.resume:
                       id: debug_1
@@ -113,6 +121,10 @@ substitutions:
                   - component.resume:
                       id: internal_temp
                       update_interval: ${report_every_modem}
+                else:
+                  - text_sensor.template.publish:
+                      id: connection
+                      state: "Wi-Fi"
         - id: start_update_checks
           then:
             - if:
@@ -216,7 +228,6 @@ mqtt:
       # Report the playlist on the sensor's own topic (hex), which is what
       # the AppDaemon app reads.
       - component.update: playlist_version
-      - component.update: connection
   on_message:
     - topic: matrice-led/image
       qos: 1
@@ -635,13 +646,7 @@ text_sensor:
     name: "Connection"
     icon: mdi:access-point-network
     entity_category: diagnostic
-    update_interval: never   # published once MQTT is connected
-    # #ifdef: one definition for the three links
-    lambda: |-
-      #ifdef USE_MODEM
-      if (modem::global_modem_component->is_enabled()) return std::string("Modem");
-      #endif
-      return std::string("Wi-Fi");
+    update_interval: never   # published by the link_on script
   - platform: version
     name: "Version"
 
