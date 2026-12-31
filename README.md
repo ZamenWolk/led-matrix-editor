@@ -13,13 +13,15 @@ It is a custom integration (backend) with a sidebar editor panel and a Lovelace 
   - **Icon layers**: any of the ~7,400 **Material Design Icons** (`mdi:thermometer`...), one colour, any size,
     crisp or anti-aliased, with a search picker; the name can be a template
   - **Image layers**: PNG/GIF/JPEG/BMP/WebP from `<config>/led_playlist/images/` (upload in the editor or copy files),
-    integer scale (nearest neighbour), **per-colour recolouring**, and a **templated path**
+    integer scale (nearest neighbour), **per-colour recolouring**, a **templated path**, animated files are played
 - **Fonts**: download from **Google Fonts** in one click, or copy `.ttf` / `.otf` files into
   `<config>/led_playlist/fonts/` (sub-folders allowed; optional extra directory in the options)
 - **Import GIF** (also animated WebP / PNG): a new playlist, or frames inserted into the open one. You choose the
   framing (crop with a movable focus, borders or stretch), the range of frames, every Nth frame, the time per frame (the original one is shown), the number
   of colours, brightness, contrast and saturation, with an animated preview and the size as sent. The frames are
   ordinary pixel frames, editable afterwards. Frames shorter than 40 ms are merged so the speed is kept
+- **Motion and animated images**: any layer can scroll, slide or bounce, and an image layer plays an animated file
+  (see [Motion](#motion-and-animated-images))
 - **▶ Preview** in the editor plays the open playlist, unsaved edits included, with its display times and repeat groups
 - The preview is rendered **by the server and quantised to RGB565**, so what you see is what the panel gets
 - **Templates are frozen when you publish.** Nothing is re-rendered or re-sent when an entity changes: what you
@@ -152,6 +154,31 @@ still loops forever. Frames 1-4 three times, then frame 5 once, then frames 6-7 
 - Frames of a group are all sent and stored once. The repeats are played by the display, so a group does not make
   the playlist bigger. The playlist id changes when a group changes, so editing a group is re-sent.
 
+## Motion and animated images
+
+A frame normally shows one picture for its display time. With a moving layer or an animated image it becomes a
+series of pictures over that time. It stays one frame in the editor, and the firmware needs nothing new.
+
+- **Motion** (at the bottom of a layer's properties), at a **speed** in pixels per second:
+  - **Scroll**: enters on one side, leaves on the other, and starts again. A text layer is set to a single line, so
+    a long text works as a ticker.
+  - **Slide**: from the layer's X / Y to a target, then stays.
+  - **Bounce**: inside a box, dashed on the preview. A layer larger than the box pans back and forth.
+- **Animated image**: an image layer with an animated GIF / WebP / PNG plays it, over and over, with the file's own
+  timings. Untick *Play the file if it is animated* to show its first picture only.
+- **Display time wins**: the animation is cut off when it ends. **Time = 1 loop** sets the frame to exactly one loop.
+- **Smoothness against size**: up to 25 images per second (each is shown 40 ms at least). A faster movement goes
+  several pixels per image and keeps its speed. **Max images per second** of the frame lowers the number of images;
+  the editor shows how many there are and how big.
+- **Loops are sent once**: when a loop fits twice or more in the display time, it is sent as a repeat group. Not for
+  a frame that is already in a repeat group (groups do not nest): there every loop is sent.
+- The whole playlist can hold 1024 images; more is an error. A playlist over about 1 MB plays but does not fit the
+  display's flash, so it is lost on reboot (publishing warns).
+- The editor's own preview shows a moving layer where its X / Y put it; **▶ Preview** shows the movement.
+  Templates are frozen at publish as always: a scrolling text shows the values of that moment.
+
+To edit the pixels of a GIF instead, use **Import GIF**.
+
 ## Text layers: colour tags
 
 Colour part of a text with tags: `Temp [c=#00ff00]21.4[/c] C`. The colour is `#rrggbb` or `#rgb`; outside any tag the
@@ -254,7 +281,7 @@ undo / redo / save / publish).
 
 ## Limits and notes
 
-- Playlist size is bounded by the device: 1024 frames in firmware, 256 in the editor, plus the flash partition. Repeats do not count as frames
+- Playlist size is bounded by the device: 1024 images in firmware, 256 frames in the editor, plus the flash partition. Repeats do not count
 - A non-admin user can see the card preview (stored templates only) but cannot edit or publish
 - Colour: truncating RGB565 packing, expanded in the preview exactly like the firmware (`(v<<3)|(v>>2)`); no gamma correction
 - `.bdf` / `.pcf` bitmap fonts are not supported, TrueType pixel fonts are
@@ -291,6 +318,7 @@ State lives on the panel element, and `render()` brings the views up to date aft
 | --- | --- |
 | `panel.js` | the editor's state, loading, saving and publishing |
 | `panel/` | the panel's operations: frames, layers, undo, preview, toolbar |
+| `motion.js` | what the editor knows about moving layers |
 | `playlist.js` | frames, layers and repeat groups as data, without any DOM |
 | `views/` | the frame list, the property panels and the GIF form |
 | `canvas.js`, `keys.js`, `steppers.js` | pointer, keyboard and touch input |

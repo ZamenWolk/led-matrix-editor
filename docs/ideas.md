@@ -33,6 +33,8 @@ Average bytes per 128x64 frame:
 
 ## Smaller playlists: store only what changed
 
+Moving layers make this more useful: a small sprite over a photo sends the whole photo again for every step.
+
 XOR each frame with the previous one before compressing: unchanged pixels become long runs of zeros. It works with
 the existing RLE, without a new library, and combines with heatshrink. Average bytes per frame:
 
@@ -96,6 +98,8 @@ is limited by writing flash.
 
 ## Editor
 
+- The Lovelace card downloads all pictures again at every refresh, which adds up with moving frames. It could keep
+  them while the published version is unchanged.
 - In the GIF import, rename "Borders" to "Background": it is also what transparent areas are filled with.
 - The Lovelace card, the header selects and the colour swatches still build HTML strings; move them to Lit.
 - If keeping the views in sync gets hard (every change has to call `render()`), turn the large parts into Lit

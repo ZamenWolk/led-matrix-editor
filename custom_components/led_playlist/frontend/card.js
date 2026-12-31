@@ -88,7 +88,12 @@ export class LedPlaylistCard extends HTMLElement {
       const cv = this.shadowRoot.getElementById("cv");
       const css = cv.getBoundingClientRect().width || 400;
       const scale = clamp(Math.round((css * (window.devicePixelRatio || 1)) / this._w), 2, 10);
-      paintDisplay(cv, f.c, this._w, this._h, { led: this._config.led, scale });
+      if (f.scale !== scale) { // painted once: round LEDs are too slow to redraw every 40 ms
+        f.shot = document.createElement("canvas"); f.scale = scale;
+        paintDisplay(f.shot, f.c, this._w, this._h, { led: this._config.led, scale });
+      }
+      cv.width = f.shot.width; cv.height = f.shot.height;
+      cv.getContext("2d").drawImage(f.shot, 0, 0);
       this.shadowRoot.getElementById("info").textContent = `Frame ${idx + 1}/${this._frames.length}${f.errors ? " (template error)" : ""}${this._config.source === "draft" ? " (draft)" : this._published_at ? " | published " + new Date(this._published_at * 1000).toLocaleString() : ""}${this._plName ? " | " + this._plName : ""}`;
       this._i++;
       this._later(step, Math.max(40, f.ms));

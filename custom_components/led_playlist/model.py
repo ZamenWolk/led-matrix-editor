@@ -4,7 +4,9 @@ playlist = {"version": 1, "frames": [frame, ...], "groups": [group, ...]}
 group    = {first: frame id, last: frame id, times: 2..255}   # frames first..last (consecutive) play `times`
            times in a row, like a repeat sign on a music sheet. No overlap, no nesting. Optional.
 frame    = {id, name, duration_ms, background: "#rrggbb", layers: [layer, ...]}   # layers bottom -> top
-layer    = {id, type: "pixels"|"text", name, visible, ...}
+layer    = {id, type: "pixels"|"text"|"icon"|"image", name, visible, motion (optional, see motion.py), ...}
+  frame:  max_fps (optional, 1..25): most pictures a second while something in the frame moves
+  image:  still (optional): show an animated file's first frame instead of playing it
   pixels: png  -> "data:image/png;base64,..." (RGBA, same size as the display, alpha 0/255)
   image:  path (HA template, relative to the images folder), fallback (path used when the file is missing /
           the template fails), x, y, scale (integer), recolor {"#src": "#target"}, tolerance (0..255)
@@ -23,6 +25,7 @@ from typing import Any
 from PIL import Image
 
 from .encoding import MAX_FRAMES, MAX_REPEAT, MIN_DURATION_MS, MIN_REPEAT, make_flags
+from .motion import MAX_FPS, normalize_motion
 
 DEFAULT_FALLBACK = "--"
 MAX_UI_FRAMES = min(MAX_FRAMES, 256)
@@ -252,13 +255,19 @@ def normalize_layer(raw: Any, width: int, height: int) -> dict | None:
     kind = raw.get("type")
     if not isinstance(kind, str) or kind not in _LAYER_FIELDS:
         return None
-    return {
+    layer = {
         "id": _id(raw.get("id")),
         "type": kind,
         "name": _str(raw.get("name"), "Layer", 60),
         "visible": bool(raw.get("visible", True)),
         **_LAYER_FIELDS[kind](raw, width, height),
     }
+    # optional keys, only present when they change something
+    if motion := normalize_motion(raw.get("motion"), width, height):
+        layer["motion"] = motion
+    if kind == "image" and raw.get("still"):
+        layer["still"] = True
+    return layer
 
 
 def normalize_frame(raw: Any, width: int, height: int) -> dict:
@@ -273,7 +282,9 @@ def normalize_frame(raw: Any, width: int, height: int) -> dict:
             layer["id"] = new_id()
         seen.add(layer["id"])
         layers.append(layer)
+    max_fps = _int(raw.get("max_fps"), MAX_FPS, 1, MAX_FPS)
     return {
+        **({"max_fps": max_fps} if max_fps < MAX_FPS else {}),
         "id": _id(raw.get("id")),
         "name": _str(raw.get("name"), "Frame", 60),
         "duration_ms": _int(raw.get("duration_ms"), 3000, MIN_DURATION_MS, MAX_DURATION_MS),

@@ -4,6 +4,7 @@ import { nameField } from "./fields.js";
 import { textLayer } from "./text-layer.js";
 import { iconLayer } from "./icon-layer.js";
 import { imageLayer } from "./image-layer.js";
+import { motionProps } from "./motion.js";
 
 const pixelLayer = (ed, l) => html`<h4>Pixel layer</h4>
   ${nameField(ed, l)}
@@ -15,5 +16,5 @@ const VIEWS = { pixels: pixelLayer, text: textLayer, icon: iconLayer, image: ima
 export function layerProps(ed) {
   const l = ed.layer;
   if (!l) return html`<div class="hint">Select a layer.</div>`;
-  return keyed(l.id, VIEWS[l.type](ed, l)); // new fields for another layer: nothing typed carries over
+  return keyed(l.id, html`${VIEWS[l.type](ed, l)}${motionProps(ed, l)}`); // new fields for another layer: nothing typed carries over
 }

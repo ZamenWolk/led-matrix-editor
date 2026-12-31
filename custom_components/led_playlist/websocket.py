@@ -50,6 +50,7 @@ def async_register_websocket(hass: HomeAssistant) -> None:
         ws_playlist_rename,
         ws_playlist_delete,
         ws_render_frame,
+        ws_animate_frame,
         ws_preview,
         ws_publish,
         ws_fonts,
@@ -209,6 +210,29 @@ async def ws_render_frame(hass: HomeAssistant, connection, msg: dict) -> None:
 
 @websocket_api.websocket_command(
     {
+        vol.Required("type"): "led_playlist/animate_frame",
+        vol.Required("entry_id"): str,
+        vol.Required("frame"): dict,
+        vol.Optional("can_repeat", default=True): bool,
+        vol.Optional("pictures", default=True): bool,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_animate_frame(hass: HomeAssistant, connection, msg: dict) -> None:
+    """The pictures a frame with moving or animated layers is played as."""
+    if (display := _display(hass, connection, msg)) is None:
+        return
+    try:
+        result = await display.async_animate_frame(msg["frame"], msg["can_repeat"], msg["pictures"])
+    except ValueError as err:
+        connection.send_error(msg["id"], "too_big", str(err))
+        return
+    connection.send_result(msg["id"], result)
+
+
+@websocket_api.websocket_command(
+    {
         vol.Required("type"): "led_playlist/preview",
         vol.Required("entry_id"): str,
         vol.Optional("source", default="published"): vol.In(["published", "draft"]),
@@ -234,10 +258,11 @@ async def ws_preview(hass: HomeAssistant, connection, msg: dict) -> None:
     if msg["source"] == "published":
         frames = await display.async_published_preview() if on_display else []
     else:
-        frames = [
-            {"id": f["id"], "duration_ms": f["duration_ms"], "flags": f["flags"], "png": f["png"], "errors": f["errors"]}
-            for f in await display.async_render_playlist(entry["id"])
-        ]
+        try:
+            frames = await display.async_render_playlist(entry["id"])
+        except ValueError as err:
+            connection.send_error(msg["id"], "too_big", str(err))
+            return
     connection.send_result(
         msg["id"],
         {

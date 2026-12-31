@@ -539,3 +539,38 @@ def test_gif_dialog_follows_the_options(editor, tmp_path):
     p.locator("#gifAdd").click()
     expect(editor.frames).to_have_count(5)
     expect(p.locator("#frames .rep").last).to_contain_text("3")
+
+
+def test_a_moving_layer_is_counted_previewed_and_saved(editor, tmp_path):
+    p = editor.panel
+    editor.field("motion", "mode").select_option("scroll")
+    expect(p.locator("#animInfo")).to_contain_text("image(s)")
+    expect(p.locator("#layerProps")).to_contain_text("Moves 1 px at a time, 20 images per second.")
+    p.locator('[data-act="fitLoop"]').click()
+    expect(editor.field("frame", "duration_s")).not_to_have_value("1")
+    p.locator("#play").click()
+    expect(p.locator("#playInfo")).to_contain_text("Frame 1/3")
+    p.locator("#playNext").click()
+    expect(p.locator("#playInfo")).to_contain_text("Frame 2/3")
+    p.locator("#playClose").click()
+    p.locator("#save").click()
+    expect(p.locator("#save")).to_have_text("Save")
+    layer = editor.saved(editor.url)["frames"][0]["layers"][0]
+    assert layer["motion"] == {"mode": "scroll", "speed": 20, "direction": "left"} and layer["wrap"] is False
+    assert len(ws(editor.url, "preview", source="draft")["frames"]) > 20
+
+
+def test_a_gif_layer_plays(editor, tmp_path):
+    from PIL import Image
+
+    p = editor.panel
+    gif = tmp_path / "blink.gif"
+    a, b = (Image.new("RGB", (16, 16), c) for c in ("red", "blue"))
+    a.save(gif, save_all=True, append_images=[b], duration=100, loop=0)
+    req = urllib.request.Request(editor.url + "/api/led_playlist/image_upload/dev?name=blink.gif", gif.read_bytes())
+    urllib.request.urlopen(req)
+    p.locator("#addImage").click()
+    editor.field("layer", "path").fill("blink.gif")
+    expect(p.locator("#animInfo")).to_contain_text("the loop plays 5 times")
+    editor.field("layer", "still").uncheck()
+    expect(p.locator("#animInfo")).to_have_count(0)

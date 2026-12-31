@@ -23,6 +23,8 @@ MAX_UPLOAD_BYTES = 15_000_000   # HA's HTTP server takes up to 16 MiB per reques
 MAX_IMAGE_PIXELS = 50_000_000   # a 48 MP phone photo fits; also bounds the memory needed to decode one
 MAX_WORK_SIDE = 1024            # bigger images are shrunk to this when used (a panel is 128x64)
 MAX_CACHE_BYTES = 64_000_000
+MAX_ANIMATION_FRAMES = 500
+MAX_ANIMATION_PIXELS = 16_000_000  # all frames together, as decoded
 PALETTE_SIDE = 256
 PALETTE_MAX_COLOURS = 2048        # flat art, even anti-aliased, stays below this; a photo goes far above
 MAX_LISTED = 2000
@@ -177,6 +179,26 @@ def open_working(source) -> Image.Image:
         return ImageOps.exif_transpose(im).convert("RGBA")
 
 
+def read_animation(path) -> list[tuple[Image.Image, int]] | None:
+    """The frames of an animated GIF / WebP / PNG with their times, or None if it has only one."""
+    with Image.open(path) as im:
+        count = getattr(im, "n_frames", 1)
+        if count < 2:
+            return None
+        k = min(1.0, MAX_WORK_SIDE / max(im.size))
+        if count > MAX_ANIMATION_FRAMES or im.width * im.height * count * k * k > MAX_ANIMATION_PIXELS:
+            raise ValueError(f"animation too big to play ({count} frames of {im.width}x{im.height})")
+        frames = []
+        for index in range(count):
+            im.seek(index)
+            im.load()
+            ms = im.info.get("duration") or 0
+            frame = im.convert("RGBA")
+            frame.thumbnail((MAX_WORK_SIDE, MAX_WORK_SIDE), Image.Resampling.LANCZOS)
+            frames.append((frame, 100 if ms <= 10 else round(ms)))  # what browsers do with "as fast as possible"
+    return frames
+
+
 def _shown_size(im: Image.Image) -> tuple[int, int]:
     """Width and height as people see the image (phone photos are often stored sideways, with an EXIF flag)."""
     try:
@@ -246,6 +268,34 @@ class ImageStore:
             self._cache[key] = rgba
             self._cache_bytes += size
         return rgba.copy()
+
+    def load_animation(self, rel: object) -> list[tuple[Image.Image, int]] | None:
+        """[(RGBA frame, ms)] of an animated file; None for a still picture or an unreadable file.
+
+        Raises ValueError for an animation too big to play.
+        """
+        path = self.resolve(rel)
+        if path is None:
+            return None
+        try:
+            key = (str(path), path.stat().st_mtime_ns, "animation")
+            with self._lock:
+                if key in self._cache:
+                    return self._cache[key]
+            frames = read_animation(path)
+        except ValueError:
+            raise
+        except Exception:  # noqa: BLE001 - unreadable / corrupt image
+            _LOGGER.warning("Cannot read image %s", rel)
+            return None
+        size = sum(f.width * f.height * 4 for f, _ in frames or [])
+        with self._lock:
+            if self._cache_bytes + size > MAX_CACHE_BYTES or len(self._cache) > 256:
+                self._cache.clear()
+                self._cache_bytes = 0
+            self._cache[key] = frames
+            self._cache_bytes += size
+        return frames
 
     # ------------------------------------------------------------- listing
     def list(self) -> list[dict]:

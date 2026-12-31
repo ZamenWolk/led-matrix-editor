@@ -21,7 +21,7 @@ from homeassistant.exceptions import TemplateError
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.template import Template
 
-from . import encoding, model, renderer
+from . import encoding, model, renderer, timeline
 from .assets import DisplayAssets
 from .const import (
     CONF_EXTRA_FONT_DIR,
@@ -212,17 +212,38 @@ class LedDisplay(PlaylistLibrary, DisplayAssets):
             "resolved": resolved,
         }
 
+    def assets(self) -> timeline.Assets:
+        return timeline.Assets(self.size, self.fonts, self.images, self.mdi)
+
+    async def async_animate_frame(self, frame: dict, can_repeat: bool, pictures: bool) -> dict[str, Any]:
+        """The pictures one (possibly unsaved) frame is played as, with templates as of now."""
+        frame = model.normalize_frame(frame, self.width, self.height)
+        texts, errors = self.resolve_texts(frame)
+        result = await self.hass.async_add_executor_job(
+            timeline.preview, frame, texts, self.assets(), can_repeat, pictures
+        )
+        return {**result, "errors": {**errors, **result["errors"]}}
+
     async def async_render_playlist(self, ref: Any = None) -> list[dict[str, Any]]:
         """A saved playlist with templates as of now (draft; may differ from what is on the display)."""
         playlist = self.find(ref)["playlist"]
-        flags = model.frame_flags(playlist)
-        frames = []
-        for frame, word in zip(playlist["frames"], flags, strict=True):
-            frames.append(
-                {"id": frame["id"], "duration_ms": frame["duration_ms"], "flags": word,
-                 **await self.async_render_frame(frame)}
-            )
-        return frames
+        frames = playlist["frames"]
+        resolved = [self.resolve_texts(frame) for frame in frames]
+
+        def _render() -> list[dict[str, Any]]:
+            show = timeline.build(frames, [t for t, _ in resolved], model.frame_flags(playlist), self.assets())
+            return [
+                {
+                    "id": frames[source]["id"],
+                    "duration_ms": ms,
+                    "flags": flags,
+                    "png": renderer.png_data_uri(renderer.device_view(raw, self.size)),
+                    "errors": resolved[source][1],
+                }
+                for (raw, ms), flags, source in zip(show.shots, show.flags, show.source, strict=True)
+            ]
+
+        return await self.hass.async_add_executor_job(_render)
 
     async def async_published_preview(self) -> list[dict[str, Any]]:
         """The frames as last sent to the display, decoded from the stored messages."""
@@ -242,25 +263,11 @@ class LedDisplay(PlaylistLibrary, DisplayAssets):
         return await self.hass.async_add_executor_job(_decode)
 
     def _build(
-        self, frames: list[dict], texts: list[dict[str, str]], salt: int, flags: list[int] | None = None
-    ) -> tuple[int, list[tuple[int, bytes, int]], list[str]]:
-        """Executor: render + encode. Returns (version, [(encoding, payload, duration)], image warnings)."""
-        raws: list[tuple[bytes, int]] = []
-        encoded: list[tuple[int, bytes, int]] = []
-        problems: list[str] = []
-        for n, (frame, frame_texts) in enumerate(zip(frames, texts, strict=True), 1):
-            image_warnings: dict[str, str] = {}
-            img, _ = renderer.render_frame(
-                frame, frame_texts, self.fonts, self.size, self.images, image_warnings, None, self.mdi
-            )
-            for layer_id, msg in image_warnings.items():
-                name = next(l["name"] for l in frame["layers"] if l["id"] == layer_id)
-                problems.append(f"Frame {n} ({frame['name']}), layer {name!r}: {msg}")
-            raw, enc, payload = renderer.encode_frame_for_device(img)
-            raws.append((raw, frame["duration_ms"]))
-            encoded.append((enc, payload, frame["duration_ms"]))
-        version = encoding.compute_version(raws, self.width, self.height, salt, flags)
-        return version, encoded, problems
+        self, frames: list[dict], texts: list[dict[str, str]], salt: int, words: list[int]
+    ) -> tuple[int, timeline.Show]:
+        """Executor: render + encode. Returns (version, what the display gets)."""
+        show = timeline.build(frames, texts, words, self.assets())
+        return encoding.compute_version(show.shots, self.width, self.height, salt, show.flags), show
 
     # -------------------------------------------------------------- publish
     async def _send(self, pub: Published) -> None:
@@ -317,13 +324,13 @@ class LedDisplay(PlaylistLibrary, DisplayAssets):
                 _LOGGER.warning("%s", w)
 
             salt = random.getrandbits(32) if force else 0
-            flags = model.frame_flags(entry["playlist"])
-            version, encoded, image_problems = await self.hass.async_add_executor_job(
-                self._build, frames, texts, salt, flags
+            version, show = await self.hass.async_add_executor_job(
+                self._build, frames, texts, salt, model.frame_flags(entry["playlist"])
             )
-            for w in image_problems:
+            encoded, flags = show.encoded, show.flags
+            for w in show.problems:
                 _LOGGER.warning("%s", w)
-            warnings.extend(image_problems)
+            warnings.extend(show.problems)
 
             if self.published and version == self.published.version and not force:
                 if self.published.playlist_id != entry["id"]:  # same pixels, different playlist: remember which

@@ -1,6 +1,7 @@
 // Layers, their properties and the pixel canvases. Methods of the panel (mixed into LedPlaylistPanel).
 import { uid, clamp, loadImage } from "../util.js";
 import { copyName, fitToDisplay, newLayer } from "../playlist.js";
+import { defaultMotion } from "../motion.js";
 
 export const layersMethods = {
   /* ---------------------------------------------------------- pixel store */
@@ -64,6 +65,29 @@ export const layersMethods = {
       l[key] = file;
       if (key === "path") fitToDisplay(l, this.images.find((i) => i.id === file), this.w, this.h);
     }, { immediate: true });
+    this.render();
+  },
+  /* --------------------------------------------------------------- motion */
+  setMotionMode(mode) {
+    const l = this.layer;
+    this.mutate(`motion:${l.id}:mode`, () => {
+      const motion = defaultMotion(mode, l, this.w, this.h);
+      if (motion) l.motion = motion;
+      else delete l.motion;
+      if (mode === "scroll" && l.type === "text") l.wrap = false; // a ticker is one long line
+    }, { immediate: true });
+    this.render();
+    this.paint();
+  },
+  setMotion(key, value) {
+    const l = this.layer;
+    this.mutate(`motion:${l.id}:${key}`, () => { l.motion = { ...l.motion, [key]: value }; });
+    this.render();
+    this.paint();
+  },
+  setStill(still) {
+    const l = this.layer;
+    this.mutate(`still:${l.id}`, () => { if (still) l.still = true; else delete l.still; });
     this.render();
   },
   /** Replace colour `source` of the selected image by `colour`; the same colour means no replacement. */

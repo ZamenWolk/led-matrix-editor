@@ -1,7 +1,8 @@
 // Name, time and background of the current frame, and its repeat group.
-import { html, keyed } from "../vendor/lit.js";
+import { html, keyed, nothing } from "../vendor/lit.js";
 import { MIN_REPEAT, MAX_REPEAT } from "../playlist.js";
 import { field } from "./fields.js";
+import { MAX_FPS, mayAnimate } from "../motion.js";
 
 export function frameProps(ed) {
   const f = ed.frame;
@@ -16,7 +17,26 @@ export function frameProps(ed) {
       <label class="inline">Background <input type="color" data-scope="frame" data-k="background" ${field(f.background)} @input=${(e) => ed.setFrame("background", e.target.value)}></label>
       <button data-act="allDur" title="Use this display time for every frame" @click=${() => ed.setAllDurations()}>Time to all</button>
     </div>
+    ${animation(ed, f)}
     ${repeatGroup(ed)}`);
+}
+
+/** For a frame whose picture changes while it is shown: how smooth, and what that costs. */
+function animation(ed, f) {
+  if (!mayAnimate(f)) return nothing;
+  const info = ed.animInfo(f);
+  const moves = f.layers.some((l) => l.visible && l.motion);
+  if (!moves && !(info?.images > 1) && !info?.error) return nothing; // a still picture
+  const seconds = (ms) => `${Math.round(ms / 10) / 100} s`;
+  const cost = !info ? "Counting images…"
+    : info.error || `${info.images} image(s), ${(info.bytes / 1024).toFixed(0)} KB${info.times > 1 ? `, the loop plays ${info.times} times` : ""}.`;
+  return html`<h4>Animation</h4>
+    <div class="row">
+      <label title="Lower makes movement jerkier and the playlist smaller">Max images per second<input type="number" min="1" max=${MAX_FPS} step="1" data-scope="frame" data-k="max_fps" ${field(f.max_fps || MAX_FPS)}
+        @input=${(e) => !Number.isNaN(e.target.valueAsNumber) && ed.setMaxFps(e.target.valueAsNumber)}></label>
+      ${info?.loop_ms ? html`<button data-act="fitLoop" title="Set the display time to exactly one loop" @click=${() => ed.setFrame("duration_ms", Math.max(40, info.loop_ms))}>Time = 1 loop (${seconds(info.loop_ms)})</button>` : nothing}
+    </div>
+    <div class="hint" id="animInfo">${cost}</div>`;
 }
 
 function repeatGroup(ed) {

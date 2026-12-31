@@ -419,6 +419,31 @@ async def main() -> int:
         await w.call(type="led_playlist/publish", entry_id=entry_id, force=True)
         await asyncio.sleep(2)
 
+        # ---- frames that move: expanded into pictures by the integration
+        playlist = (await w.call(type="led_playlist/get", entry_id=entry_id))["result"]["playlist"]
+        ticker = model.new_text_layer(128, "Temp {{ states('input_number.does_not_exist') }}")
+        ticker.update(wrap=False, y=20, motion={"mode": "scroll", "speed": 25, "direction": "left"})
+        moving = model.new_frame(128, 64, "Ticker")
+        moving.update(duration_ms=30000, layers=[ticker])
+        r = await w.call(type="led_playlist/animate_frame", entry_id=entry_id, frame=moving)
+        anim = r.get("result", {})
+        check("animate_frame returns the pictures of one loop, to be repeated",
+              r["success"] and anim["images"] > 100 and anim["times"] > 1 and len(anim["shots"]) == anim["images"], str(r)[:300])
+        r = await w.call(type="led_playlist/animate_frame", entry_id=entry_id, frame={**moving, "duration_ms": 3600000}, can_repeat=False)
+        check("an animation too long for the display is refused", not r["success"] and r["error"]["code"] == "too_big", str(r)[:300])
+        before = playlist["frames"]
+        t16 = time.time()
+        r = await w.call(type="led_playlist/publish", entry_id=entry_id, playlist={"version": 1, "frames": [moving], "groups": []}, force=True)
+        check("publish of a moving frame", r["success"] and r["result"]["info"]["frames"] == anim["images"], str(r)[:300])
+        got = await wait_for(lambda: (p := dev.playlist(t16)) and p, 40)
+        check("device gets every picture, with a repeat group around the loop",
+              bool(got) and len(got[1]) == anim["images"] and got[1][0]["flags"] == 1 and got[1][anim["body"] - 1]["flags"] >> 8 == anim["times"],
+              str(got and len(got[1])))
+        r = await w.call(type="led_playlist/preview", entry_id=entry_id, source="draft")
+        check("draft card gets the same pictures", r["success"] and len(r["result"]["frames"]) == anim["images"], str(r)[:200])
+        await w.call(type="led_playlist/publish", entry_id=entry_id, playlist={"version": 1, "frames": before, "groups": []}, force=True)
+        await asyncio.sleep(2)
+
         # ---- multiple playlists per display
         r = await w.call(type="led_playlist/get", entry_id=entry_id)
         pls = r["result"]["playlists"]

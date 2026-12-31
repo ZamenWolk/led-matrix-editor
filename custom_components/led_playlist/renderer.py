@@ -166,10 +166,8 @@ def _draw_line(draw, font, line: str, colours: list[str], origin: tuple[int, int
         k = j
 
 
-def render_text_layer(
-    layer: dict, text: str, fonts, size: tuple[int, int]
-) -> tuple[Image.Image, list[int]]:
-    """Draw one text layer on a transparent canvas; return (canvas, [x, y, w, h] of its box)."""
+def _lay_out(layer: dict, text: str, fonts) -> tuple:
+    """(font, mode, colour of every character, line spans, lines, line height, top padding, total height)"""
     font = fonts.load(layer["font"], layer["size"])
     line_h = max(1, sum(font.getmetrics()) + layer["line_spacing"])
     text, char_colours = parse_colour_tags(text, layer["color"])
@@ -177,7 +175,14 @@ def render_text_layer(
     spans = _wrap(font, text, layer["w"] if layer["wrap"] else None, mode)
     lines = [text[a:b] for a, b in spans]
     pad_top, pad_bottom = _overshoot(font, lines, mode)
-    total_h = pad_top + line_h * len(lines) + pad_bottom
+    return font, mode, char_colours, spans, lines, line_h, pad_top, pad_top + line_h * len(lines) + pad_bottom
+
+
+def render_text_layer(
+    layer: dict, text: str, fonts, size: tuple[int, int]
+) -> tuple[Image.Image, list[int]]:
+    """Draw one text layer on a transparent canvas; return (canvas, [x, y, w, h] of its box)."""
+    font, mode, char_colours, spans, lines, line_h, pad_top, total_h = _lay_out(layer, text, fonts)
     box_h = layer["h"] or total_h
     canvas = Image.new("RGBA", size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(canvas)
@@ -191,10 +196,8 @@ def render_text_layer(
     return canvas, [layer["x"], layer["y"], layer["w"], box_h]
 
 
-def render_image_layer(
-    layer: dict, path: str, images, size: tuple[int, int], warnings: dict[str, str], used: dict[str, str]
-) -> tuple[Image.Image, list[int]] | None:
-    """Draw one image layer on a transparent canvas; (canvas, [x, y, w, h]) or None if nothing to draw."""
+def find_image(layer: dict, path: str, images, warnings: dict[str, str], used: dict[str, str]):
+    """(file drawn, its picture) for an image layer, the fallback if needed; None if there is neither."""
     if images is None:
         return None
     im = images.load(path)
@@ -208,9 +211,24 @@ def render_image_layer(
         warnings[layer["id"]] = f"image {path!r} not found, layer left out"
         return None
     used[layer["id"]] = chosen
+    return chosen, im
+
+
+def fit_image(layer: dict, im: Image.Image) -> Image.Image:
+    """A picture recoloured and resized as the image layer asks."""
     im = recolor(im, layer["recolor"], layer["tolerance"])
     target = target_size(im.width, im.height, layer["fit"], layer["scale"], layer["w"], layer["h"])
-    im = resize_image(im, target, layer["resize"] == "smooth")
+    return resize_image(im, target, layer["resize"] == "smooth")
+
+
+def render_image_layer(
+    layer: dict, path: str, images, size: tuple[int, int], warnings: dict[str, str], used: dict[str, str]
+) -> tuple[Image.Image, list[int]] | None:
+    """Draw one image layer on a transparent canvas; (canvas, [x, y, w, h]) or None if nothing to draw."""
+    found = find_image(layer, path, images, warnings, used)
+    if found is None:
+        return None
+    im = fit_image(layer, found[1])
     canvas = Image.new("RGBA", size, (0, 0, 0, 0))
     canvas.paste(im, (layer["x"], layer["y"]))
     return canvas, [layer["x"], layer["y"], im.width, im.height]
@@ -249,7 +267,58 @@ def render_icon_layer(
     return canvas, [layer["x"], layer["y"], layer["size"], layer["size"]]
 
 
-def _layer_image(
+MAX_SPRITE = (8192, 1024)  # a moving text can be far wider than the display
+_MARGIN = 8
+
+
+def _text_sprite(layer: dict, text: str, fonts) -> tuple[Image.Image, tuple[int, int]]:
+    """A text layer drawn whole, however far it reaches outside its box and the display."""
+    font, mode, _, _, lines, _, _, total_h = _lay_out(layer, text, fonts)
+    at_zero = {**layer, "x": 0, "y": 0}
+    widths = [font.getlength(line, mode=mode) for line in lines] or [0]
+    lefts = [_line_x(at_zero, w) for w in widths]
+    left = int(min(lefts)) - _MARGIN
+    top = _block_y(at_zero, layer["h"] or total_h, total_h) - _MARGIN
+    right = int(max(x + w for x, w in zip(lefts, widths))) + _MARGIN
+    size = (min(MAX_SPRITE[0], right - left), min(MAX_SPRITE[1], total_h + 2 * _MARGIN))
+    canvas, _ = render_text_layer({**layer, "x": -left, "y": -top}, text, fonts, size)
+    return canvas, (layer["x"] + left, layer["y"] + top)
+
+
+def _whole_layer(
+    layer: dict, texts: dict[str, str], fonts, size: tuple[int, int], images, mdi,
+    warnings: dict[str, str], used: dict[str, str],
+) -> tuple[Image.Image, tuple[int, int]] | None:
+    """A layer's content uncut by the display, and where its corner goes."""
+    kind = layer["type"]
+    if kind == "text":
+        return _text_sprite(layer, texts.get(layer["id"], layer["text"]), fonts)
+    if kind == "pixels":
+        return decode_png(layer["png"], size), (0, 0)
+    if kind == "image":
+        found = find_image(layer, texts.get(layer["id"], layer["path"]), images, warnings, used)
+        return (fit_image(layer, found[1]), (layer["x"], layer["y"])) if found else None
+    square = (layer["size"], layer["size"])
+    drawn = render_icon_layer({**layer, "x": 0, "y": 0}, texts.get(layer["id"], layer["icon"]), mdi, square, warnings, used)
+    return (drawn[0], (layer["x"], layer["y"])) if drawn else None
+
+
+def layer_sprite(
+    layer: dict, texts: dict[str, str], fonts, size: tuple[int, int], images, mdi,
+    warnings: dict[str, str], used: dict[str, str],
+) -> tuple[Image.Image, tuple[int, int]] | None:
+    """What a layer draws, cut to its visible pixels, with the position of that picture; None if empty."""
+    whole = _whole_layer(layer, texts, fonts, size, images, mdi, warnings, used)
+    if whole is None:
+        return None
+    picture, (x, y) = whole
+    box = picture.getchannel("A").getbbox()
+    if box is None:
+        return None
+    return picture.crop(box), (x + box[0], y + box[1])
+
+
+def draw_layer(
     layer: dict, texts: dict[str, str], fonts, size: tuple[int, int], images, mdi,
     warnings: dict[str, str], used: dict[str, str],
 ) -> tuple[Image.Image, list[int] | None] | None:
@@ -285,7 +354,7 @@ def render_frame(
     img = Image.new("RGBA", size, hex_to_rgb(frame["background"]) + (255,))
     boxes: dict[str, list[int]] = {}
     for layer in frame["layers"]:
-        drawn = _layer_image(layer, texts, fonts, size, images, mdi, warnings, used) if layer["visible"] else None
+        drawn = draw_layer(layer, texts, fonts, size, images, mdi, warnings, used) if layer["visible"] else None
         if drawn:
             canvas, box = drawn
             if box:

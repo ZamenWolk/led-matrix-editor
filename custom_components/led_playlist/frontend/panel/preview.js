@@ -19,6 +19,24 @@ export const previewMethods = {
       });
     } catch (_) { /* the preview reports errors, a missing thumbnail is enough here */ }
   },
+  /** Image count, size and loop time of the current frame; asked again when it changes, the old answer meanwhile. */
+  animInfo(frame) {
+    this.syncPixels();
+    const can_repeat = !this.isGrouped();
+    const key = JSON.stringify([frame, can_repeat]);
+    if (this._animKey !== key) {
+      this._animKey = key;
+      clearTimeout(this._animTimer);
+      this._animTimer = setTimeout(async () => {
+        let info;
+        try { info = await this.ws("animate_frame", { entry_id: this.entryId, frame, can_repeat, pictures: false }); } catch (e) { info = { error: errText(e) }; }
+        if (this._animKey !== key) return;
+        this._anim = { id: frame.id, info };
+        this.render();
+      }, 400);
+    }
+    return this._anim?.id === frame.id ? this._anim.info : null;
+  },
   /* -------------------------------------------------------------- render */
   requestRender(immediate = false) {
     clearTimeout(this._rt);
@@ -67,6 +85,11 @@ export const previewMethods = {
     };
     const l = this.layer;
     if (l && l.type === "text" && this.boxes[l.id]) drawBox(this.boxes[l.id], true);
+    if (l?.motion?.mode === "bounce") drawBox(l.motion.box, true);
+    if (l?.motion?.mode === "slide") { // where it ends up
+      const b = this.boxes[l.id];
+      drawBox(b ? [b[0] + l.motion.to_x - (l.x || 0), b[1] + l.motion.to_y - (l.y || 0), b[2], b[3]] : [l.motion.to_x, l.motion.to_y, 2, 2], false);
+    }
     if (this.tool === "move") for (const [id, b] of Object.entries(this.boxes)) if (!l || id !== l.id) drawBox(b, false);
   },
 };

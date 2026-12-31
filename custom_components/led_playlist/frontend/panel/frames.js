@@ -1,6 +1,7 @@
 // Frames and repeat groups. Methods of the panel (mixed into LedPlaylistPanel).
 import { uid, clamp, loadImage } from "../util.js";
 import { clampTimes, copyName, fixGroups, groupSpans, moveFrame, removeFrame } from "../playlist.js";
+import { MAX_FPS } from "../motion.js";
 
 export const framesMethods = {
   /* --------------------------------------------------------------- repeat groups */
@@ -88,6 +89,13 @@ export const framesMethods = {
     this.mutate(`frame:${frame.id}:${key}`, () => { frame[key] = value; }, { immediate: key === "background" });
     this.render();
   },
+  setMaxFps(value) {
+    const frame = this.frame, fps = clamp(Math.round(value), 1, MAX_FPS);
+    this.mutate(`frame:${frame.id}:max_fps`, () => { if (fps < MAX_FPS) frame.max_fps = fps; else delete frame.max_fps; });
+    this.render();
+  },
+  /** Is the current frame inside a repeat group? Its own loop then cannot be one. */
+  isGrouped() { return this.spans().some((s) => this.frameIdx >= s.a && this.frameIdx <= s.b); },
   setAllDurations() {
     this.mutate("alldur", () => this.playlist.frames.forEach((f) => (f.duration_ms = this.frame.duration_ms)));
     this.render();

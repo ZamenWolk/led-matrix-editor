@@ -23,7 +23,7 @@ pkg = types.ModuleType("lp")
 pkg.__path__ = [str(PKG_DIR)]
 sys.modules["lp"] = pkg
 
-from lp import animation, encoding, fonts, model, renderer  # noqa: E402
+from lp import animation, encoding, fonts, model, renderer, timeline  # noqa: E402
 from lp import images as imglib  # noqa: E402
 from lp import mdi as mdilib  # noqa: E402
 
@@ -56,6 +56,10 @@ env.globals.update(
 
 library = model.normalize_library(json.loads(STORE.read_text()) if STORE.exists() else None, W, H)
 active = {"id": None, "name": None}  # playlist on the (simulated) display
+
+
+def assets():
+    return timeline.Assets((W, H), registry, images, mdi)
 
 
 def find(ref=None):
@@ -118,15 +122,10 @@ def render_frame(frame):
 def publish(entry, force=False):
     global last_messages
     playlist = entry["playlist"]
-    raws, enc = [], []
-    for f in playlist["frames"]:
-        texts, _ = resolve(f)
-        img, _b = renderer.render_frame(f, texts, registry, (W, H), images, None, None, mdi)
-        raw, e, payload = renderer.encode_frame_for_device(img)
-        raws.append((raw, f["duration_ms"]))
-        enc.append((e, payload, f["duration_ms"]))
-    flags = model.frame_flags(playlist)
-    version = encoding.compute_version(raws, W, H, random.getrandbits(32) if force else 0, flags)
+    frames = playlist["frames"]
+    show = timeline.build(frames, [resolve(f)[0] for f in frames], model.frame_flags(playlist), assets())
+    enc, flags = show.encoded, show.flags
+    version = encoding.compute_version(show.shots, W, H, random.getrandbits(32) if force else 0, flags)
     last_messages = [
         encoding.build_message(encoding=e, payload=p, version=version, index=i, count=len(enc), duration_ms=ms, width=W, height=H, flags=flags[i])
         for i, (e, p, ms) in enumerate(enc)
@@ -194,13 +193,23 @@ def ws_render_frame(msg):
     return render_frame(msg["frame"])
 
 
+def ws_animate_frame(msg):
+    frame = model.normalize_frame(msg["frame"], W, H)
+    texts, errors = resolve(frame)
+    res = timeline.preview(frame, texts, assets(), msg.get("can_repeat", True), msg.get("pictures", True))
+    return {**res, "errors": {**errors, **res["errors"]}}
+
+
 def ws_preview(msg):
     entry = find(msg.get("playlist_id"))
     frames = entry["playlist"]["frames"]
-    shown = []
-    for f, word in zip(frames, model.frame_flags(entry["playlist"])):
-        rendered = {k: v for k, v in render_frame(f).items() if k in ("png", "errors")}
-        shown.append({"id": f["id"], "duration_ms": f["duration_ms"], "flags": word, **rendered})
+    resolved = [resolve(f) for f in frames]
+    show = timeline.build(frames, [t for t, _ in resolved], model.frame_flags(entry["playlist"]), assets())
+    shown = [
+        {"id": frames[i]["id"], "duration_ms": ms, "flags": word, "errors": resolved[i][1],
+         "png": renderer.png_data_uri(renderer.device_view(raw, (W, H)))}
+        for (raw, ms), word, i in zip(show.shots, show.flags, show.source)
+    ]
     return {"width": W, "height": H, "source": msg.get("source", "published"), "playlist_id": entry["id"],
             "playlist_name": entry["name"], "on_display": entry["id"] == active["id"], "frames": shown}
 
