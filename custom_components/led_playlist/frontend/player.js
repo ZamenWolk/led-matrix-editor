@@ -10,18 +10,23 @@ import { dialogRenderer } from "./views/dialog.js";
 export async function openPlayer(ed) {
   const dlg = ed.$("playDlg");
   if (dlg.open) return;
-  let info = "Rendering…", playing = true;
+  let info = "Rendering…", playing = true; // what the dialog shows; the clock is in transport()
   const say = (text) => { info = text; render(); };
-  const render = dialogRenderer(dlg, () => html`<canvas id="playCv"></canvas><div id="playBar"><div></div></div>
+  const button = (id, title, action, label) => html`<button id=${id} title=${title} @click=${() => ed.player?.[action]()}>${label}</button>`;
+  const render = dialogRenderer(dlg, () => html`<canvas id="playCv"></canvas>
+    <input type="range" id="playSeek" min="0" max="0" step="1" value="0" title="Position in the loop: drag to move" aria-label="Position in the loop">
     <div class="row">
-      <button id="playPrev" title="Previous frame (Left)" @click=${() => ed.player?.prev()}>&#9198;</button><button id="playToggle" class="primary" title="Play / pause (Space)" @click=${() => ed.player?.toggle()}>${playing ? "Pause" : "Play"}</button><button id="playNext" title="Next frame (Right)" @click=${() => ed.player?.next()}>&#9197;</button>
+      ${button("playPrev", "Previous frame (Left)", "prev", "\u23ee")}${button("playBack", "One image back (,)", "stepBack", "\u2039")}
+      <button id="playToggle" class="primary" title="Play / pause (Space)" @click=${() => ed.player?.toggle()}>${playing ? "Pause" : "Play"}</button>
+      ${button("playStep", "One image on (.)", "stepOn", "\u203a")}${button("playNext", "Next frame (Right)", "next", "\u23ed")}
+      <span class="hint" id="playTime"></span>
       <span class="hint grow" id="playInfo">${info}</span><button id="playClose" @click=${() => dlg.close()}>Close</button>
     </div>`);
   render();
   const q = (id) => dlg.querySelector("#" + id);
   dlg.showModal();
-  let closed = false, frameRequest = 0;
-  dlg.addEventListener("close", () => { closed = true; cancelAnimationFrame(frameRequest); ed.player = null; }, { once: true });
+  let closed = false;
+  dlg.addEventListener("close", () => { closed = true; ed.player = null; }, { once: true });
   ed.syncPixels();
   const { w, h } = ed, frames = ed.playlist.frames, clips = [], shots = [];
   const spans = ed.spans();
@@ -58,39 +63,83 @@ export async function openPlayer(ed) {
   const ms = order.map((o) => Math.max(40, o.ms));
   const starts = []; let total = 0;
   for (const d of ms) { starts.push(total); total += d; }
-  const cv = q("playCv"), bar = q("playBar").firstChild;
-  cv.width = shots[0][0].width; cv.height = shots[0][0].height;
-  let pos = 0, since = performance.now(), done = 0; // done: ms of the current frame already played
+  transport(ed, { cv: q("playCv"), seek: q("playSeek"), time: q("playTime") }, { order, ms, starts, total }, {
+    alive: () => !closed,
+    paint: (ctx, { frame, shot }) => ctx.drawImage(shots[frame][shot], 0, 0),
+    size: shots[0][0],
+    describe: ({ frame, image, images }) => say(`Frame ${frame + 1}/${frames.length} "${frames[frame].name}", ${frames[frame].duration_ms / 1000} s${images > 1 ? `, image ${image}/${images}` : ""} | loop ${(total / 1000).toFixed(1)} s${warnings ? ` | ${warnings} frame(s) with template warnings` : ""}`),
+    setPlaying: (value) => { playing = value; render(); },
+  });
+}
+
+/** For every picture: its place among those of its frame, and how many the frame has. */
+function numberWithinFrames(order) {
+  const numbers = [];
+  let start = 0;
+  for (let i = 1; i <= order.length; i++) {
+    if (i < order.length && !order[i].first) continue;
+    for (let k = start; k < i; k++) numbers.push({ image: k - start + 1, images: i - start });
+    start = i;
+  }
+  return numbers;
+}
+
+/** Run the clock over the pictures, and give the dialog its controls (`ed.player`, the position bar). */
+function transport(ed, { cv, seek, time }, { order, ms, starts, total }, view) {
+  cv.width = view.size.width; cv.height = view.size.height;
+  seek.max = total;
+  let pos = 0, since = performance.now(), done = 0; // done: ms of the current picture already played
+  let playing = true, scrubbing = false;
+  const numbers = numberWithinFrames(order);
   const show = () => {
-    const { frame: i, shot } = order[pos];
-    cv.getContext("2d").drawImage(shots[i][shot], 0, 0);
-    say(`Frame ${i + 1}/${frames.length} "${frames[i].name}", ${frames[i].duration_ms / 1000} s | loop ${(total / 1000).toFixed(1)} s${warnings ? ` | ${warnings} frame(s) with template warnings` : ""}`);
+    view.paint(cv.getContext("2d"), order[pos]);
+    view.describe({ ...order[pos], ...numbers[pos] });
+  };
+  const moved = () => {
+    if (!scrubbing) seek.value = starts[pos] + done;
+    time.textContent = `${((starts[pos] + done) / 1000).toFixed(2)} s`;
+  };
+  /** Go to `at` ms of the loop. */
+  const goTo = (at) => {
+    const target = starts.findLastIndex((s) => s <= at);
+    const changed = target !== pos;
+    pos = target;
+    done = at - starts[pos];
+    since = performance.now() - done;
+    if (changed) show();
   };
   const tick = (now) => {
-    if (playing) {
-      let t = now - since;
+    if (!view.alive()) return;
+    if (playing && !scrubbing) {
+      const t = now - since;
       if (t >= ms[pos]) { // keep the remainder, so that screen refresh steps do not add up over a loop
         const at = (starts[pos] + t) % total;
-        pos = starts.findLastIndex((s) => s <= at);
-        t = at - starts[pos];
-        since = now - t;
-        show();
-      }
-      done = Math.max(0, t);
+        goTo(at);
+        since = now - done;
+      } else done = Math.max(0, t);
     }
-    bar.style.width = `${(100 * (starts[pos] + done)) / total}%`;
-    frameRequest = requestAnimationFrame(tick);
+    moved();
+    requestAnimationFrame(tick);
   };
-  const jump = (d) => { // to the start of the next or previous frame
-    do pos = (pos + d + order.length) % order.length; while (!order[pos].first);
+  const setPlaying = (value) => {
+    playing = value;
+    since = performance.now() - done;
+    view.setPlaying(value);
+  };
+  const place = (i) => { // to the start of picture i
+    pos = (i + order.length) % order.length;
     done = 0; since = performance.now(); show();
   };
-  const toggle = () => {
-    playing = !playing;
-    since = performance.now() - done;
-    render();
+  const jump = (d) => { // to the start of the next or previous frame
+    let i = pos;
+    do i = (i + d + order.length) % order.length; while (!order[i].first);
+    place(i);
   };
-  ed.player = { toggle, prev: () => jump(-1), next: () => jump(1) };
+  const step = (d) => { setPlaying(false); place(pos + d); };
+  seek.addEventListener("input", () => goTo(Math.min(total - 1, Number(seek.value))));
+  seek.addEventListener("pointerdown", () => { scrubbing = true; });
+  for (const end of ["pointerup", "pointercancel", "change"]) seek.addEventListener(end, () => { scrubbing = false; since = performance.now() - done; });
+  ed.player = { toggle: () => setPlaying(!playing), prev: () => jump(-1), next: () => jump(1), stepBack: () => step(-1), stepOn: () => step(1) };
   show();
-  frameRequest = requestAnimationFrame(tick);
+  requestAnimationFrame(tick);
 }

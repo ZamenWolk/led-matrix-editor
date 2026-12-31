@@ -62,7 +62,8 @@ export const PANEL_HTML = `
       #gifCv { display:block; width:100%; aspect-ratio:2/1; background:#000; border-radius:6px; }
       #gifDlg input[type=range] { width:100%; }
       #playCv { display:block; width:100%; max-height:70vh; object-fit:contain; background:#000; border-radius:6px; }
-      #playBar { width:100%; height:4px; margin:6px 0; background:var(--divider-color); } #playBar div { height:100%; width:0; background:var(--primary-color); }
+      #playSeek { display:block; width:100%; margin:6px 0; accent-color:var(--primary-color); }
+      #playTime { min-width:52px; font-variant-numeric:tabular-nums; }
       table { width:100%; border-collapse:collapse; font-size:13px; } td, th { text-align:left; padding:3px 6px; border-bottom:1px solid var(--divider-color); }
       /* Tablets and phones: one column. The preview stays pinned at the top while the rest scrolls underneath,
          so what you edit is always in view. */

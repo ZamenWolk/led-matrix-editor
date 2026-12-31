@@ -22,7 +22,8 @@ It is a custom integration (backend) with a sidebar editor panel and a Lovelace 
   ordinary pixel frames, editable afterwards. Frames shorter than 40 ms are merged so the speed is kept
 - **Motion and animated images**: any layer can scroll, slide or bounce, and an image layer plays an animated file
   (see [Motion](#motion-and-animated-images))
-- **▶ Preview** in the editor plays the open playlist, unsaved edits included, with its display times and repeat groups
+- **▶ Preview** in the editor plays the open playlist, unsaved edits included, with its display times and repeat groups.
+  Drag the position bar to move in the loop, jump between frames (arrow keys) or step one image at a time (`,` and `.`)
 - The preview is rendered **by the server and quantised to RGB565**, so what you see is what the panel gets
 - **Templates are frozen when you publish.** Nothing is re-rendered or re-sent when an entity changes: what you
   published stays on the display until you publish again (button, `led_playlist.publish` service, or an automation)

@@ -223,8 +223,29 @@ def test_player(editor):
     p.locator("#playToggle").click()
     p.locator("#playNext").click()
     expect(p.locator("#playInfo")).to_contain_text("Frame 2/3")
+    p.locator("#playStep").click()  # the frames are still ones: a picture each
+    expect(p.locator("#playInfo")).to_contain_text("Frame 3/3")
+    editor.page.keyboard.press(",")
+    expect(p.locator("#playInfo")).to_contain_text("Frame 2/3")
+    p.locator("#playSeek").fill("2500")
+    expect(p.locator("#playInfo")).to_contain_text("Frame 3/3")
+    expect(p.locator("#playTime")).to_have_text("2.50 s")
     p.locator("#playClose").click()
     expect(p.locator("#playDlg")).to_be_hidden()
+
+
+def test_player_steps_through_the_images_of_a_moving_frame(editor):
+    p = editor.panel
+    editor.field("motion", "mode").select_option("slide")
+    p.locator("#play").click()
+    expect(p.locator("#playInfo")).to_contain_text("image 1/")
+    p.locator("#playStep").click()
+    expect(p.locator("#playToggle")).to_have_text("Play")  # stepping pauses
+    p.locator("#playSeek").fill("0")
+    expect(p.locator("#playInfo")).to_contain_text("image 1/")
+    p.locator("#playStep").click()
+    expect(p.locator("#playInfo")).to_contain_text("image 2/")
+    expect(p.locator("#playTime")).to_have_text("0.05 s")
 
 
 def test_playlists_dialog(editor):

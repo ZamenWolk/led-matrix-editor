@@ -2,7 +2,7 @@
 
 const TOOLS = { p: "pencil", e: "eraser", f: "fill", i: "picker", v: "move" };
 const ARROWS = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
-const PLAYER = { " ": "toggle", ArrowLeft: "prev", ArrowRight: "next" };
+const PLAYER = { " ": "toggle", ArrowLeft: "prev", ArrowRight: "next", ",": "stepBack", ".": "stepOn" };
 const MOVABLE = ["text", "image", "icon"];
 
 export function handleKey(ed, e) {
