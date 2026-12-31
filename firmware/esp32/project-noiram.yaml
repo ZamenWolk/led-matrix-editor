@@ -5,23 +5,32 @@
 # ---- Settings you may want to change ---------------------------------------
 
 substitutions:
-  link: wifi             # wifi or modem (or on the command line: esphome -s link modem ...)
+  # wifi, modem, or both: Wi-Fi first, the modem if Wi-Fi is not there at boot
+  # (or on the command line: esphome -s link both ...)
+  link: wifi
+  wifi_timeout: 30s      # "both" only: how long Wi-Fi gets before the modem takes over
   friendly_name: project-noiram
-  max_brightness: "40"   # placeholder, put your value here
-  brightness_levels: "10"
+  max_brightness_usb: "40"   # placeholder, put your value here
+  max_brightness_power: "90"
+  brightness_levels: "20"
   encoder_step: "1"
   # Frequent on Wi-Fi, sparser on the modem (paid data, about half a cent per MB).
-  report_every: ${ {'wifi':'1min', 'modem':'5min'}[link] }         # sensors
-  update_check_every: ${ {'wifi':'1h', 'modem':'6h'}[link] }      # firmware; MQTT can trigger one anytime
+  report_every_wifi: 1min           # sensors
+  report_every_modem: 5min
+  update_check_every_wifi: 1h       # firmware; MQTT can trigger one anytime
+  update_check_every_modem: 6h
+  # Rate at boot; "both" slows down if it falls back to the modem.
+  report_every: ${ report_every_modem if link == 'modem' else report_every_wifi }
   ota_auth: !secret project_noiram__ota_auth
   ota_host: !secret project_noiram__ota_host
 
-  # What differs between the two links; only the one named by `link` is built
-  # (see `packages`). Anything that names wifi.* or modem.* belongs here, and the
-  # shared parts reach it through a script such as link_off.
+  # What differs between the links; only the one named by `link` is built (see
+  # `packages`). Anything that names wifi.* or modem.* belongs here, and the
+  # shared parts reach it through the scripts link_on, link_off and
+  # start_update_checks.
   links:
     wifi:
-      wifi:
+      wifi: &wifi_config
         ssid: !secret wifi_ssid
         password: !secret wifi_password
         use_psram: true
@@ -29,32 +38,94 @@ substitutions:
         - id: link_off
           then:
             - wifi.disable:
+        - id: link_on
+          then:
+            - delay: 1ms
+        - id: start_update_checks
+          then:
+            # First check within 5 s, then on the schedule. Each one is a TLS handshake.
+            - component.resume:
+                id: update_http_request_1
+                update_interval: ${update_check_every_wifi}
     modem:
-      modem:
+      modem: &modem_config
+        enable_on_boot: false
         model: SIM7670
         apn: simbase
-        rx_pin: GPIO16
-        tx_pin: GPIO17
-      sensor:
+        rx_pin: GPIO8
+        tx_pin: GPIO18
+      sensor: &modem_sensors
         - platform: modem
-          ber:
-            name: Ber
-            filters:
-              - throttle: ${report_every}
           rssi:
             name: Rssi
             filters:
-              - throttle: ${report_every}
-      text_sensor:
+              - throttle: ${report_every_modem}
+      text_sensor: &modem_text_sensors
         - platform: modem
           network_type:
             name: Network Type
+            icon: mdi:radio-tower
             filters:
-              - throttle: ${report_every}
+              - throttle: ${report_every_modem}
       script:
         - id: link_off
           then:
             - modem.disable:
+        - id: link_on
+          then:
+            - delay: 2s
+            - modem.enable:
+        - id: start_update_checks
+          then:
+            - component.resume:
+                id: update_http_request_1
+                update_interval: ${update_check_every_modem}
+    # The choice is made once, at boot: nothing switches over afterwards.
+    both:
+      wifi: *wifi_config
+      modem: *modem_config
+      sensor: *modem_sensors
+      text_sensor: *modem_text_sensors
+      script:
+        - id: link_off
+          then:
+            - wifi.disable:
+            - modem.disable:
+        - id: link_on
+          then:
+            - wait_until:
+                condition:
+                  wifi.connected:
+                timeout: ${wifi_timeout}
+            - if:
+                condition:
+                  not:
+                    wifi.connected:
+                then:
+                  - wifi.disable:
+                  - modem.enable:
+                  - component.resume:
+                      id: debug_1
+                      update_interval: ${report_every_modem}
+                  - component.resume:
+                      id: sensor_uptime_1
+                      update_interval: ${report_every_modem}
+                  - component.resume:
+                      id: internal_temp
+                      update_interval: ${report_every_modem}
+        - id: start_update_checks
+          then:
+            - if:
+                condition:
+                  modem.enabled:   # the fallback happened
+                then:
+                  - component.resume:
+                      id: update_http_request_1
+                      update_interval: ${update_check_every_modem}
+                else:
+                  - component.resume:
+                      id: update_http_request_1
+                      update_interval: ${update_check_every_wifi}
 
 # ---- Board -----------------------------------------------------------------
 
@@ -65,16 +136,19 @@ esphome:
     - hub75/hub75_playlist.h
     - <driver/usb_serial_jtag.h>   # for the "USB host" sensor
   on_boot:
-    priority: -100   # after the components are set up
+    priority: -100
     then:
-      - lambda: |-
+      - lambda: |
           App.set_loop_interval(5);      // the default 16 ms is coarse for short frames
           hub75_playlist::load_saved();
-      - component.update: display_hub75_1   # draw before lighting up the panel
+      - component.update: display_hub75_1
       - script.execute: apply_brightness
       - component.update: playlist_version
       - script.execute: start_network
-
+      - sensor.template.publish:
+          id: mise_a_jour
+          state: -1
+        
 esp32:
   variant: ESP32S3
   framework:
@@ -101,12 +175,13 @@ psram:
   mode: quad            # "octal" if your module is an R8 variant (e.g. N16R8)
 
 # ---- Logs and diagnostics --------------------------------------------------
-
+  
 logger:
   level: DEBUG          # ceiling, compiled in
-  initial_level: DEBUG   # what you get after each boot
+  initial_level: INFO   # what you get after each boot
 
 debug:
+  id: debug_1
   update_interval: ${report_every}
 
 # ---- Network ---------------------------------------------------------------
@@ -134,7 +209,7 @@ mqtt:
   topic_prefix: matrice-led
   max_payload_size: 20kB
   log_topic:
-    level: NONE
+    level: DEBUG
     topic: matrice-led/logs
   on_connect:
     then:
@@ -167,6 +242,30 @@ http_request:
 ota:
   - platform: http_request
     id: ota_http_request_1
+    on_begin:
+      - then:
+          - lambda: hub75_playlist::loading = true;
+          - sensor.template.publish:
+              id: mise_a_jour
+              state: 0
+          - component.update: display_hub75_1
+    on_progress:
+      - then:
+          - sensor.template.publish:
+              id: mise_a_jour
+              state: !lambda return x;
+    on_end:
+      - then:
+          - lambda: hub75_playlist::loading = false;
+          - sensor.template.publish:
+              id: mise_a_jour
+              state: 100
+    on_abort:
+      then:
+          - lambda: hub75_playlist::loading = false;
+          - sensor.template.publish:
+              id: mise_a_jour
+              state: -1
 
 update:
   - platform: http_request
@@ -192,6 +291,7 @@ display:
         hub75_playlist::draw(it);
     brightness: 0   # apply_brightness sets the real value in on_boot
     double_buffer: true
+    gamma_correct: CIE1931
 
 image:
   - platform: file
@@ -203,6 +303,7 @@ light:
   - platform: esp32_rmt_led_strip
     name: "Status NeoPixel"
     id: neopixel
+    icon: mdi:led-on
     pin: GPIO4
     num_leds: 1
     chipset: WS2812
@@ -223,33 +324,38 @@ globals:
     type: int
     restore_value: true
     initial_value: "${encoder_step}"
+  - id: last_applied_brightness
+    type: int
+    restore_value: true
 
 script:
   # Heavy network work one step at a time, so two TLS handshakes never overlap at boot.
   - id: start_network
     then:
+      - script.execute:
+          id: link_on
       - wait_until:
           condition:
             lambda: return network::is_connected();   # Wi-Fi or modem
-      - delay: 15s
+      - delay: 5s
       - mqtt.enable:
       - wait_until:
           condition:
             mqtt.connected:
           timeout: 60s      # check for updates even if MQTT is broken
       - delay: 20s          # time for the retained playlist to arrive and be saved
-      # First check within 5 s, then on the schedule. Each one is a TLS handshake.
-      - component.resume:
-          id: update_http_request_1
-          update_interval: ${update_check_every}
+      - script.execute: start_update_checks
   - id: apply_brightness
     then:
       - hub75.set_brightness:
           brightness: !lambda |-
             if (!id(screen_on)) return 0;
             const int level = std::min(${brightness_levels}, id(brightness_level));
-            const int curve = lroundf(${max_brightness} * powf(level / (float) ${brightness_levels}, 2.2f));
-            return std::min(${max_brightness}, std::max(level, curve));
+            const int curve = lroundf(((int)id(max_brightness_current).state) * powf(level / (float) ${brightness_levels}, 2.2f));
+            id(last_applied_brightness) = std::min(((int)id(max_brightness_current).state), std::max(level, curve));
+            return id(last_applied_brightness);
+      # Every change goes through here, so Home Assistant stays in sync.
+      - component.update: screen_level
   # Knob and up/down buttons. Going below the lowest level turns the screen off
   # (the level is kept for the encoder button); going up while off turns it on
   # at the lowest level; going down while off does nothing.
@@ -286,6 +392,7 @@ script:
     then:
       - hub75.set_brightness:
           brightness: 0
+      - mqtt.disable:
       - delay: 1s
       - script.execute: link_off
       - delay: 2s
@@ -302,13 +409,26 @@ interval:
 binary_sensor:
   - platform: gpio
     name: "Encoder button"
-    pin: { number: GPIO11, mode: INPUT_PULLUP, inverted: true }
+    id: encoder_button
+    icon: "mdi:gesture-tap"
+    pin: 
+      number: GPIO11
+      mode: INPUT_PULLUP
+      inverted: true
     filters:
       - delayed_on: 10ms
       - delayed_off: 10ms
-    on_press:
-      - lambda: id(screen_on) = !id(screen_on);
-      - script.execute: apply_brightness
+    on_click:
+      - &shutdown_hold
+        min_length: 5s
+        max_length: 10s
+        then:
+          - script.execute:
+              id: shutdown_script
+      - max_length: 1s
+        then:
+        - lambda: id(screen_on) = !id(screen_on);
+        - script.execute: apply_brightness
   - platform: gpio
     id: binary_sensor_gpio_up
     pin:
@@ -323,12 +443,7 @@ binary_sensor:
           - script.execute:
               id: change_brightness
               delta: ${encoder_step}
-      - &shutdown_hold
-        min_length: 5s
-        max_length: 10s
-        then:
-          - script.execute:
-              id: shutdown_script
+      - *shutdown_hold
   - platform: copy
     source_id: binary_sensor_gpio_up
     id: copy_up
@@ -377,6 +492,16 @@ binary_sensor:
           time_on: 200ms
     internal: true
     on_state: *hold_led
+  - platform: copy
+    source_id: encoder_button
+    id: copy_encoder
+    filters:
+      - autorepeat:
+          delay: 200ms   # first "on" as short as the others (default 1s)
+          time_off: 800ms
+          time_on: 200ms
+    internal: true
+    on_state: *hold_led
   # On while a computer talks over the USB port, off on a plain power supply.
   # Nothing acts on it yet.
   - platform: template
@@ -387,12 +512,58 @@ binary_sensor:
     filters:
       - delayed_on_off: 2s
     lambda: return usb_serial_jtag_is_connected();
+    on_state:
+      - then:
+          - if:
+              condition:
+                lambda: |
+                  return x;
+              then:
+                - number.set:
+                    id: max_brightness_current
+                    value: ${max_brightness_usb}
+              else:
+                - number.set:
+                    id: max_brightness_current
+                    value: ${max_brightness_power}
+    trigger_on_initial_state: true
+    
+number:
+  - platform: template
+    id: max_brightness_current
+    max_value: 255
+    min_value: 1
+    step: 1
+    update_interval: never
+    optimistic: true
+    on_value:
+      - script.execute: apply_brightness
+    initial_value: ${max_brightness_usb}
+  - platform: template
+    id: screen_level
+    name: "Niveau écran"
+    icon: mdi:brightness6
+    min_value: 0
+    max_value: ${brightness_levels}
+    step: 1
+    update_interval: never
+    lambda: "return id(screen_on) ? (float) id(brightness_level) : 0.0f;"
+    set_action:
+      - lambda: |-
+          const int level = lroundf(x);
+          id(screen_on) = level > 0;
+          if (level > 0) id(brightness_level) = level;   // 0 keeps the last level
+      - script.execute: apply_brightness
 
 sensor:
   - platform: rotary_encoder
     id: encoder
-    pin_a: { number: GPIO9, mode: INPUT_PULLUP }
-    pin_b: { number: GPIO10, mode: INPUT_PULLUP }
+    pin_a: 
+      number: GPIO9
+      mode: INPUT_PULLUP
+    pin_b:
+      number: GPIO10
+      mode: INPUT_PULLUP
     on_clockwise:
       - script.execute:
           id: change_brightness
@@ -407,6 +578,7 @@ sensor:
     update_interval: ${report_every}
     expire_after: 2h
   - platform: internal_temperature
+    id: internal_temp
     name: Internal Temperature
     update_interval: ${report_every}
     expire_after: 2h
@@ -425,6 +597,24 @@ sensor:
       name: "Free PSRAM"
     cpu_frequency:
       name: "CPU Frequency"
+  - platform: template
+    name: "Mise à jour"
+    icon: mdi:progress-download
+    unit_of_measurement: "%"
+    id: mise_a_jour
+    update_interval: ${report_every}
+    entity_category: diagnostic
+  - platform: template
+    name: "Luminosité écran"
+    icon: mdi:brightness5
+    state_class: measurement
+    filters:
+      - delta:
+          min_value: 0.5
+      - debounce: 5s
+    update_interval: 1s
+    lambda: |-
+      if (!id(screen_on)) return 0; return id(last_applied_brightness);
 
 # ---- Other entities shown in Home Assistant --------------------------------
 
@@ -446,16 +636,49 @@ select:
   - platform: logger
     name: Log level
 
+switch:
+  - platform: template
+    name: Loading switch
+    id: switch_template_1
+    icon: mdi:timer-sand
+    restore_mode: DISABLED
+    lambda: |-
+      return hub75_playlist::loading;
+    turn_off_action:
+      - lambda: |
+          hub75_playlist::loading = false;
+    turn_on_action:
+      - lambda: |
+          hub75_playlist::loading = true;
+  - platform: template
+    name: "Écran"
+    icon: mdi:led-strip-variant
+    restore_mode: DISABLED   # screen_on already restores itself
+    lambda: return id(screen_on);
+    turn_on_action:
+      - globals.set:
+          id: screen_on
+          value: "true"
+      - script.execute: apply_brightness
+    turn_off_action:
+      - globals.set:
+          id: screen_on
+          value: "false"
+      - script.execute: apply_brightness
+  
+
 button:
   - platform: template
     name: Check update
     id: button_template_1
+    icon: mdi:cloud-search
     on_press:
       - then:
           - update.check: update_http_request_1
   - platform: template
     name: Force update
     id: button_template_2
+    icon: mdi:cloud-download
     on_press:
       - then:
           - script.execute: force_update
