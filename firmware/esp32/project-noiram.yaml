@@ -510,7 +510,7 @@ binary_sensor:
     device_class: connectivity
     entity_category: diagnostic
     filters:
-      - delayed_on_off: 2s
+      - delayed_on_off: 500ms
     lambda: return usb_serial_jtag_is_connected();
     on_state:
       - then:
