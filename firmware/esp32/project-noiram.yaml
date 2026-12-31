@@ -216,6 +216,7 @@ mqtt:
       # Report the playlist on the sensor's own topic (hex), which is what
       # the AppDaemon app reads.
       - component.update: playlist_version
+      - component.update: connection
   on_message:
     - topic: matrice-led/image
       qos: 1
@@ -629,6 +630,18 @@ text_sensor:
       char buf[9];
       snprintf(buf, sizeof(buf), "%08X", (unsigned) hub75_playlist::active.version);
       return std::string(buf);
+  - platform: template
+    id: connection
+    name: "Connection"
+    icon: mdi:access-point-network
+    entity_category: diagnostic
+    update_interval: never   # published once MQTT is connected
+    # #ifdef: one definition for the three links
+    lambda: |-
+      #ifdef USE_MODEM
+      if (modem::global_modem_component->is_enabled()) return std::string("Modem");
+      #endif
+      return std::string("Wi-Fi");
   - platform: version
     name: "Version"
 

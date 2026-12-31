@@ -88,6 +88,8 @@ is limited by writing flash.
 - The `force_update` script reinstalls even when the version is unchanged.
 - If internal RAM gets short: `CONFIG_ESP_WIFI_IRAM_OPT` and `CONFIG_ESP_WIFI_RX_IRAM_OPT` set to `"n"` free up to
   about 19 KB, at the cost of Wi-Fi throughput.
+- Same, for `link: both` on the modem: `wifi.disable` only stops the Wi-Fi driver. Calling `esp_wifi_deinit()` after
+  it should free its memory (not tried), and `wifi.enable` must never follow.
 - Cap the brightness when the board is powered by a computer's USB port, which supplies little current.
   `usb_serial_jtag_is_connected()` is true only when a USB host is talking to the board, so not on the power
   cord. Not tried in ESPHome yet. A charge-only cable to the computer would go unnoticed.
